@@ -133,6 +133,39 @@ if(EMSCRIPTEN)
             ${CMAKE_CURRENT_SOURCE_DIR}/js/leaves.wasm
     )
 
+    set(LEAVES_INSPECTOR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools/browserstore-inspector")
+    add_executable(leaves_inspector EXCLUDE_FROM_ALL
+        ${LEAVES_INSPECTOR_DIR}/inspector_bindings.cpp)
+    target_link_libraries(leaves_inspector PRIVATE wasm_core blake3)
+    target_link_options(leaves_inspector PRIVATE
+        -lembind
+        --no-entry
+        -sDYNAMIC_EXECUTION=0
+        -sEMBIND_AOT=1
+        -sMODULARIZE=1
+        -sEXPORT_ES6=1
+    )
+    set_target_properties(leaves_inspector PROPERTIES OUTPUT_NAME "inspector")
+
+    add_custom_command(
+        OUTPUT
+            ${LEAVES_INSPECTOR_DIR}/inspector.js
+            ${LEAVES_INSPECTOR_DIR}/inspector.wasm
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:leaves_inspector>
+            ${LEAVES_INSPECTOR_DIR}/inspector.js
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE_DIR:leaves_inspector>/inspector.wasm
+            ${LEAVES_INSPECTOR_DIR}/inspector.wasm
+        DEPENDS leaves_inspector
+        COMMENT "Generating BrowserStore inspector WASM assets"
+    )
+    add_custom_target(browserstore_inspector
+        DEPENDS
+            ${LEAVES_INSPECTOR_DIR}/inspector.js
+            ${LEAVES_INSPECTOR_DIR}/inspector.wasm
+    )
+
     # ── Browser test target ────────────────────────────────────
     # Build all browser WASM targets in debug mode:
     #   cmake -B build-wasm-debug -G Ninja -DLEAVES_BROWSER_DEBUG=ON

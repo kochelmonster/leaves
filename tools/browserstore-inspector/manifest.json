@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Leaves BrowserStore Inspector",
+  "version": "0.1.0",
+  "description": "DevTools panel to browse leaves BrowserStore databases (IndexedDB) of the inspected page for debugging.",
+  "devtools_page": "devtools.html",
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": ["scripting"],
+  "host_permissions": ["<all_urls>"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  }
+}
