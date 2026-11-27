@@ -247,7 +247,7 @@ BOOST_FIXTURE_TEST_CASE(intersection_prefix_group, PublicMergerFixture) {
   source.find(next_key);
   const auto snapshot = source.txn_id();
   BOOST_REQUIRE(destination.start_transaction());
-  BOOST_REQUIRE(leaves::intersect(destination, source, second, 8));
+  BOOST_REQUIRE(leaves::set_intersection(destination, source, second, 8));
   BOOST_CHECK(!destination.is_valid());
   BOOST_CHECK_EQUAL(source.key(), Slice(next_key));
   BOOST_CHECK(source.txn_id() == snapshot);
@@ -306,7 +306,7 @@ BOOST_FIXTURE_TEST_CASE(intersection_reference_matrix, PublicMergerFixture) {
         expected.insert(key);
     }
     BOOST_REQUIRE(result.start_transaction());
-    BOOST_REQUIRE(leaves::intersect(result, left, right, key_size));
+    BOOST_REQUIRE(leaves::set_intersection(result, left, right, key_size));
     check_intersection_keys(result, expected);
     BOOST_REQUIRE(result.commit());
     check_intersection_keys(result, expected);
@@ -320,7 +320,7 @@ BOOST_FIXTURE_TEST_CASE(intersection_reference_matrix, PublicMergerFixture) {
         expected.insert(key);
     }
     BOOST_REQUIRE(reverse.start_transaction());
-    BOOST_REQUIRE(leaves::intersect(reverse, right, left, key_size));
+    BOOST_REQUIRE(leaves::set_intersection(reverse, right, left, key_size));
     check_intersection_keys(reverse, expected);
     BOOST_REQUIRE(reverse.rollback());
   }
@@ -385,16 +385,16 @@ BOOST_FIXTURE_TEST_CASE(intersection_accepts_prefix_subtree, PublicMergerFixture
 BOOST_FIXTURE_TEST_CASE(intersection_empty_and_identical_inputs, PublicMergerFixture) {
   auto empty = storage->open("empty").cursor();
   BOOST_REQUIRE(destination.start_transaction());
-  BOOST_REQUIRE(leaves::intersect(destination, source, empty, 0));
+  BOOST_REQUIRE(leaves::set_intersection(destination, source, empty, 0));
   check_intersection_keys(destination, {});
   BOOST_REQUIRE(destination.rollback());
   for (const auto& key : {"", "prefix", "prefix/child", "other"})
     put(source, key, "ignored");
   BOOST_REQUIRE(source.commit());
   BOOST_REQUIRE(destination.start_transaction());
-  BOOST_REQUIRE(leaves::intersect(destination, source, empty, 0));
+  BOOST_REQUIRE(leaves::set_intersection(destination, source, empty, 0));
   check_intersection_keys(destination, {});
-  BOOST_REQUIRE(leaves::intersect(destination, source, source, 0));
+  BOOST_REQUIRE(leaves::set_intersection(destination, source, source, 0));
   check_intersection_keys(destination, {"", "prefix", "prefix/child", "other"});
   BOOST_REQUIRE(destination.rollback());
 }
@@ -408,13 +408,13 @@ BOOST_FIXTURE_TEST_CASE(intersection_guards, PublicMergerFixture) {
   put(second, "alpha", "ignored");
   BOOST_REQUIRE(source.commit());
   BOOST_REQUIRE(second.commit());
-  BOOST_CHECK(!leaves::intersect(destination, source, second, 0));
+  BOOST_CHECK(!leaves::set_intersection(destination, source, second, 0));
   BOOST_REQUIRE(destination.start_transaction());
   destination.find("position");
   const std::string position(destination.key().data(), destination.key().size());
-  BOOST_CHECK(!leaves::intersect(uninitialized, source, second, 0));
-  BOOST_CHECK(!leaves::intersect(destination, uninitialized, second, 0));
-  BOOST_CHECK(!leaves::intersect(destination, source, uninitialized, 0));
+  BOOST_CHECK(!leaves::set_intersection(uninitialized, source, second, 0));
+  BOOST_CHECK(!leaves::set_intersection(destination, uninitialized, second, 0));
+  BOOST_CHECK(!leaves::set_intersection(destination, source, uninitialized, 0));
   source.find("a");
   second.find("alpha");
   OperationStats stats;
@@ -423,32 +423,32 @@ BOOST_FIXTURE_TEST_CASE(intersection_guards, PublicMergerFixture) {
   BOOST_CHECK_EQUAL(destination.key(), Slice(position));
   BOOST_CHECK_EQUAL(source.key(), Slice("a"));
   BOOST_CHECK_EQUAL(second.key(), Slice("alpha"));
-  BOOST_CHECK(!leaves::intersect(destination, source, empty_source, 2));
-  BOOST_CHECK(!leaves::intersect(destination, source, second, SIZE_MAX));
+  BOOST_CHECK(!leaves::set_intersection(destination, source, empty_source, 2));
+  BOOST_CHECK(!leaves::set_intersection(destination, source, second, SIZE_MAX));
   source.remove();
   BOOST_REQUIRE(source.commit());
   put(second, "z", "short unmatched key");
   BOOST_REQUIRE(second.commit());
-  BOOST_CHECK(!leaves::intersect(destination, source, second, 2));
-  BOOST_CHECK(!leaves::intersect(destination, empty_source, second, 2));
+  BOOST_CHECK(!leaves::set_intersection(destination, source, second, 2));
+  BOOST_CHECK(!leaves::set_intersection(destination, empty_source, second, 2));
   put(source, "pending", "write");
-  BOOST_CHECK(!leaves::intersect(destination, source, second, 0));
+  BOOST_CHECK(!leaves::set_intersection(destination, source, second, 0));
   BOOST_REQUIRE(source.rollback());
   put(second, "pending", "write");
-  BOOST_CHECK(!leaves::intersect(destination, source, second, 0));
+  BOOST_CHECK(!leaves::set_intersection(destination, source, second, 0));
   BOOST_REQUIRE(second.rollback());
-  BOOST_CHECK(!leaves::intersect(destination, destination, second, 0));
-  BOOST_CHECK(!leaves::intersect(destination, source, destination, 0));
+  BOOST_CHECK(!leaves::set_intersection(destination, destination, second, 0));
+  BOOST_CHECK(!leaves::set_intersection(destination, source, destination, 0));
   put(destination, "existing", "kept");
-  BOOST_CHECK(!leaves::intersect(destination, source, second, 0));
+  BOOST_CHECK(!leaves::set_intersection(destination, source, second, 0));
   check_value(destination, "existing", "kept");
   BOOST_REQUIRE(destination.rollback());
   BOOST_REQUIRE(destination.start_transaction(false, true));
-  BOOST_CHECK(!leaves::intersect(destination, source, second, 0));
+  BOOST_CHECK(!leaves::set_intersection(destination, source, second, 0));
   BOOST_REQUIRE(destination.rollback());
   BOOST_REQUIRE(destination.start_transaction());
   BOOST_REQUIRE(destination.prepare_commit(false));
-  BOOST_CHECK(!leaves::intersect(destination, source, second, 0));
+  BOOST_CHECK(!leaves::set_intersection(destination, source, second, 0));
   BOOST_REQUIRE(destination.rollback());
 }
 
@@ -467,7 +467,7 @@ BOOST_FIXTURE_TEST_CASE(intersection_exception_cleanup, PublicMergerFixture) {
   BOOST_CHECK(destination.is_transaction_active());
   BOOST_CHECK(!destination.is_valid());
   BOOST_CHECK_EQUAL(source.key(), Slice("1"));
-  BOOST_REQUIRE(leaves::intersect(destination, source, source, 0));
+  BOOST_REQUIRE(leaves::set_intersection(destination, source, source, 0));
   BOOST_REQUIRE(destination.rollback());
   check_intersection_keys(destination, {});
 }
@@ -481,7 +481,7 @@ BOOST_FIXTURE_TEST_CASE(intersection_source_snapshot, PublicMergerFixture) {
   put(writer, "new", "ignored");
   BOOST_REQUIRE(writer.commit());
   BOOST_REQUIRE(destination.start_transaction());
-  BOOST_REQUIRE(leaves::intersect(destination, source, writer, 0));
+  BOOST_REQUIRE(leaves::set_intersection(destination, source, writer, 0));
   BOOST_CHECK(source.txn_id() == snapshot);
   BOOST_CHECK_EQUAL(source.key(), Slice("old"));
   check_intersection_keys(destination, {"old"});
@@ -521,7 +521,7 @@ BOOST_FIXTURE_TEST_CASE(intersection_shape_boundaries, PublicMergerFixture) {
     BOOST_REQUIRE(left.commit());
     BOOST_REQUIRE(right.commit());
     BOOST_REQUIRE(destination.start_transaction());
-    BOOST_REQUIRE(leaves::intersect(destination, left, right, scenario.key_size));
+    BOOST_REQUIRE(leaves::set_intersection(destination, left, right, scenario.key_size));
     check_intersection_keys(destination, scenario.expected);
     BOOST_REQUIRE(destination.rollback());
   }
@@ -544,7 +544,7 @@ BOOST_AUTO_TEST_CASE(intersection_does_not_transform_values) {
   right_db.aspect().reject_values = true;
   result_db.aspect().reject_values = true;
   BOOST_REQUIRE(result.start_transaction());
-  BOOST_REQUIRE(leaves::intersect(result, left, right, 0));
+  BOOST_REQUIRE(leaves::set_intersection(result, left, right, 0));
   BOOST_REQUIRE(result.commit());
   result_db.aspect().reject_values = false;
   check_intersection_keys(result, {"key"});
@@ -573,12 +573,12 @@ BOOST_AUTO_TEST_CASE(intersection_cross_backend_and_reopen) {
     BOOST_REQUIRE(left.commit());
     BOOST_REQUIRE(right.commit());
     BOOST_REQUIRE(cached_result.start_transaction());
-    BOOST_REQUIRE(leaves::intersect(cached_result, left, right, 0));
+    BOOST_REQUIRE(leaves::set_intersection(cached_result, left, right, 0));
     BOOST_REQUIRE(cached_result.commit(true));
     check_intersection_keys(cached_result, expected);
     auto mapped_result = mapped->open("result").cursor();
     BOOST_REQUIRE(mapped_result.start_transaction());
-    BOOST_REQUIRE(leaves::intersect(mapped_result, cached_result, left, 0));
+    BOOST_REQUIRE(leaves::set_intersection(mapped_result, cached_result, left, 0));
     BOOST_REQUIRE(mapped_result.commit(true));
     check_intersection_keys(mapped_result, expected);
     PublicMergerFixture::check_value(left, std::string(320, 'P') + "0", big_value);
@@ -603,7 +603,7 @@ BOOST_FIXTURE_TEST_CASE(intersection_shared_storage_growth, PublicMergerFixture)
   BOOST_REQUIRE(source.commit());
   const auto original_size = storage->file_size();
   BOOST_REQUIRE(destination.start_transaction());
-  BOOST_REQUIRE(leaves::intersect(destination, source, source, 0));
+  BOOST_REQUIRE(leaves::set_intersection(destination, source, source, 0));
   BOOST_CHECK_GT(storage->file_size(), original_size);
   check_intersection_keys(destination, expected);
   BOOST_REQUIRE(destination.commit());
