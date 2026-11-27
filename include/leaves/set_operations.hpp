@@ -15,8 +15,8 @@ bool set_union(const DestinationCursor& destination, const SourceCursor& source)
 // matches; a nonzero key_size matches by that many leading bytes and retains
 // the matching full keys from first. Result values are empty.
 template <typename DestinationCursor, typename FirstCursor, typename SecondCursor>
-bool intersect(const DestinationCursor& destination, const FirstCursor& first,
-               const SecondCursor& second, size_t key_size) {
+bool set_intersection(const DestinationCursor& destination, const FirstCursor& first,
+                      const SecondCursor& second, size_t key_size) {
   _SetOperationObserver observer;
   return _SetOperations::intersect(destination, first, second, key_size, observer);
 }

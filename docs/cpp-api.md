@@ -388,8 +388,8 @@ custom policy is needed. The C++ keyword `union` cannot be a function name.
 
 ```cpp
 template <typename DestinationCursor, typename FirstCursor, typename SecondCursor>
-bool intersect(const DestinationCursor& destination, const FirstCursor& first,
-               const SecondCursor& second, size_t key_size);
+bool set_intersection(const DestinationCursor& destination, const FirstCursor& first,
+                      const SecondCursor& second, size_t key_size);
 ```
 
 The destination must be empty. The function retains the **complete keys from
@@ -417,7 +417,7 @@ bool select_orders(const leaves::MapStorage::storage_ptr& storage) {
     auto result = storage->open("selected_orders").cursor();
     if (!result.start_transaction()) return false;
     try {
-        if (!leaves::intersect(result, index, customers, 8)) {
+        if (!leaves::set_intersection(result, index, customers, 8)) {
             result.rollback();
             return false;
         }

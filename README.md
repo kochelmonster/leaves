@@ -318,7 +318,7 @@ Include `<leaves/set_operations.hpp>` for:
 
 - `leaves::set_union(dst_cursor, src_cursor)`: merger-backed in-place union;
     source values win on shared keys.
-- `leaves::intersect(dst_cursor, first_cursor, second_cursor, key_size)`:
+- `leaves::set_intersection(dst_cursor, first_cursor, second_cursor, key_size)`:
     optimized structural trie intersection into an empty destination, retaining
     full matching keys from the first input with empty values. Use `key_size = 0`
     for exact keys or a positive byte width for fixed-ID prefix matching.
