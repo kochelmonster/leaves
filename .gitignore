@@ -5,7 +5,7 @@ waf
 .gcov
 graphs
 tmp
-.wasm
+*.wasm
 benchmarks/db_bench_browser.js
 benchmarks/.playwright-profile/Default
 benchmarks/db_bench_browser.wasm
@@ -15,6 +15,7 @@ benchmarks/profile_browser.mjs
 js/leaves.js
 js/leaves_replication.js
 js/leaves.wasm
+tools/browserstore-inspector/inspector.*
 tests/ws_replication/node_modules
 *.gcov
 *.lvs*

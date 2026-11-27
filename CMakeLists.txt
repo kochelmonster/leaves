@@ -133,6 +133,39 @@ if(EMSCRIPTEN)
             ${CMAKE_CURRENT_SOURCE_DIR}/js/leaves.wasm
     )
 
+    set(LEAVES_INSPECTOR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools/browserstore-inspector")
+    add_executable(leaves_inspector EXCLUDE_FROM_ALL
+        ${LEAVES_INSPECTOR_DIR}/inspector_bindings.cpp)
+    target_link_libraries(leaves_inspector PRIVATE wasm_core blake3)
+    target_link_options(leaves_inspector PRIVATE
+        -lembind
+        --no-entry
+        -sDYNAMIC_EXECUTION=0
+        -sEMBIND_AOT=1
+        -sMODULARIZE=1
+        -sEXPORT_ES6=1
+    )
+    set_target_properties(leaves_inspector PROPERTIES OUTPUT_NAME "inspector")
+
+    add_custom_command(
+        OUTPUT
+            ${LEAVES_INSPECTOR_DIR}/inspector.js
+            ${LEAVES_INSPECTOR_DIR}/inspector.wasm
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:leaves_inspector>
+            ${LEAVES_INSPECTOR_DIR}/inspector.js
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE_DIR:leaves_inspector>/inspector.wasm
+            ${LEAVES_INSPECTOR_DIR}/inspector.wasm
+        DEPENDS leaves_inspector
+        COMMENT "Generating BrowserStore inspector WASM assets"
+    )
+    add_custom_target(browserstore_inspector
+        DEPENDS
+            ${LEAVES_INSPECTOR_DIR}/inspector.js
+            ${LEAVES_INSPECTOR_DIR}/inspector.wasm
+    )
+
     # ── Browser test target ────────────────────────────────────
     # Build all browser WASM targets in debug mode:
     #   cmake -B build-wasm-debug -G Ninja -DLEAVES_BROWSER_DEBUG=ON
@@ -668,37 +701,15 @@ endif()
 
 add_custom_target(cov
 COMMAND lcov --gcov-tool "${LEAVES_GCOV_TOOL}" -d . --zerocounters
-COMMAND rm -rf lcov-report
-COMMAND mkdir lcov-report
-COMMAND ./test_twoquecache
-COMMAND ./test_cursor
-COMMAND ./test_node
-COMMAND ./test_memory
-COMMAND ./test_bits
-COMMAND ./test_mmap
-COMMAND ./test_db
-COMMAND ./test_bigmemory
-COMMAND ./test_string_insert
-COMMAND ./test_multithread
-COMMAND ./test_merger
-COMMAND ./test_tributary
-COMMAND ./test_serial
-COMMAND ./test_transfer
-COMMAND ./test_replication_fsm
-COMMAND ./test_replication_api
-COMMAND ./test_replication_multiclient
-COMMAND ./test_hash_lookup
-COMMAND ./test_hash_updater
-COMMAND ./test_fstore
-COMMAND ./test_wal
-COMMAND ./test_memstore
-COMMAND ./test_map_storage
-COMMAND ./test_file_storage
-COMMAND ./test_aspect
-COMMAND lcov --gcov-tool "${LEAVES_GCOV_TOOL}" -c -d . -o lcov-report/report.info -b . --ignore-errors mismatch,negative --include '${CMAKE_CURRENT_SOURCE_DIR}/include/*' --exclude '*/third_party/*'
-COMMAND genhtml -o lcov-report lcov-report/report.info
-COMMENT &quot;Generated Coverage Report Successfully!&quot;
-DEPENDS test_cursor test_memory test_bits test_mmap test_db test_node test_bigmemory test_string_insert test_multithread test_merger test_tributary test_serial test_twoquecache test_transfer test_replication_fsm test_replication_api test_replication_multiclient test_hash_lookup test_hash_updater test_fstore test_memstore test_map_storage test_file_storage test_aspect
+COMMAND ${CMAKE_COMMAND} -E rm -rf lcov-report
+COMMAND ${CMAKE_COMMAND} -E make_directory lcov-report
+COMMAND ${CMAKE_CTEST_COMMAND} --test-dir "${CMAKE_CURRENT_BINARY_DIR}" -C "$<CONFIG>" --output-on-failure
+COMMAND lcov --gcov-tool "${LEAVES_GCOV_TOOL}" -c -d . -o lcov-report/report.info -b . --ignore-errors mismatch,negative --include "${CMAKE_CURRENT_SOURCE_DIR}/include/*" --exclude "*/third_party/*"
+COMMAND genhtml --ignore-errors inconsistent -o lcov-report lcov-report/report.info
+COMMENT "Running tests and generating coverage report"
+DEPENDS leaves_tests
+USES_TERMINAL
+VERBATIM
 )
 endif()
 

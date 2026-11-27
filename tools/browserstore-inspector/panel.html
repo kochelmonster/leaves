@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <link rel="stylesheet" href="panel.css" />
+  </head>
+  <body>
+    <div id="toolbar">
+      <button id="refresh" title="Rescan the inspected page and discard cached areas">⟳ Refresh</button>
+      <span id="status"></span>
+    </div>
+    <div id="main">
+      <div id="sidebar">
+        <div class="sidebar-title">Stores</div>
+        <div id="stores"></div>
+      </div>
+      <div id="content">
+        <div id="searchbar">
+          <input id="search" type="text" placeholder="Filter by key prefix..." disabled />
+          <span id="count"></span>
+          <button id="statistics" disabled title="Traverse the database to calculate exact statistics">Calculate statistics</button>
+        </div>
+        <div id="statistics-output" hidden></div>
+        <div id="table">
+          <div id="thead"><span class="c-key">Key</span><span class="c-val">Value</span></div>
+          <div id="viewport">
+            <div id="spacer"></div>
+            <div id="rows"></div>
+          </div>
+        </div>
+        <div id="detail" hidden>
+          <div id="detail-head">
+            <span id="detail-title"></span>
+            <button id="detail-close">✕</button>
+          </div>
+          <pre id="detail-body"></pre>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="panel.js"></script>
+  </body>
+</html>
