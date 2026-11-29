@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <queue>
 #include <stdexcept>
@@ -3845,6 +3846,41 @@ BOOST_FIXTURE_TEST_CASE(test_purge_interrupt_forces_immediate_reschedule_hint,
 
   BOOST_CHECK_EQUAL(result.purged, 1);
   BOOST_CHECK_EQUAL(result.oldest_remaining_ts, older_than);
+}
+
+BOOST_FIXTURE_TEST_CASE(test_purge_does_not_wait_for_active_writer,
+                        ReplicationFixture) {
+  auto path = (test_temp_dir / "purge_active_writer.lvs").string();
+  auto storage = Storage::create(path.c_str());
+  auto db = storage->open<Storage::ReplicationDB>("test", false);
+  auto* impl = db._internal();
+
+  {
+    auto cursor = impl->create_cursor();
+    BOOST_REQUIRE(cursor->start_transaction());
+    _little_uint64_t ts_le = 1;
+    cursor->get_deletion_cursor().find(Slice("expired"));
+    cursor->get_deletion_cursor().value(Slice((uint8_t*)&ts_le, sizeof(ts_le)));
+    BOOST_REQUIRE(cursor->commit());
+  }
+
+  auto writer = impl->create_cursor();
+  BOOST_REQUIRE(writer->start_transaction());
+
+  auto pending = std::async(std::launch::async, [&] { return impl->_do_purge(2); });
+  if (pending.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+    writer->rollback();
+    pending.wait();
+    BOOST_FAIL("Purge waited for the active write transaction");
+  }
+  auto busy = pending.get();
+  BOOST_CHECK(busy.writer_busy);
+  BOOST_CHECK_EQUAL(busy.purged, 0u);
+
+  BOOST_REQUIRE(writer->commit());
+  auto done = impl->_do_purge(2);
+  BOOST_CHECK(!done.writer_busy);
+  BOOST_CHECK_EQUAL(done.purged, 1u);
 }
 
 BOOST_FIXTURE_TEST_CASE(test_big_value_hash, ReplicationFixture) {

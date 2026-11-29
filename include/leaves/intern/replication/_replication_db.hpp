@@ -479,7 +479,11 @@ struct _ReplicationDB
   struct PurgeResult {
     size_t purged;
     uint64_t oldest_remaining_ts;  // 0 = deletion trie empty
+    bool writer_busy = false;      // another write transaction held the lock
   };
+
+  // Delay before retrying a purge that found another writer active.
+  static constexpr uint64_t PURGE_BUSY_RETRY_SECONDS = 1;
 
   static uint64_t _current_time() {
     return static_cast<uint64_t>(
@@ -504,7 +508,9 @@ struct _ReplicationDB
     // Schedule the next run (unless cancelled)
     if (!_purge_cancelled.load(std::memory_order_acquire)) {
       uint64_t next_seconds;
-      if (result.oldest_remaining_ts > 0) {
+      if (result.writer_busy) {
+        next_seconds = PURGE_BUSY_RETRY_SECONDS;
+      } else if (result.oldest_remaining_ts > 0) {
         // Items remain — wake when the oldest one expires
         uint64_t expire_at = result.oldest_remaining_ts + retention;
         next_seconds = (expire_at > now) ? expire_at - now : 0;
@@ -537,8 +543,11 @@ struct _ReplicationDB
       if (empty) return {0, 0};
     }
 
+    // Never wait for another writer: single-threaded runtimes (browser
+    // timers) run the purge while a suspended user transaction holds the
+    // lock, so blocking would spin forever.  Retry later instead.
     auto cursor = create_cursor();
-    [[maybe_unused]] bool r = cursor->start_transaction();
+    if (!cursor->start_transaction(true)) return {0, 0, true};
     // Clear the interrupt that our own start_transaction() just set
     // (we are still _in_purge, so it would self-interrupt immediately).
     _purge_interrupt.store(false, std::memory_order_relaxed);
