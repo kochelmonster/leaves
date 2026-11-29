@@ -4188,6 +4188,49 @@ BOOST_FIXTURE_TEST_CASE(test_big_value_multiple_chunks, ReplicationFixture) {
   }
 }
 
+// Replicates exact area-boundary payloads and verifies every received byte.
+BOOST_FIXTURE_TEST_CASE(test_big_value_area_boundary_replication,
+                        ReplicationFixture) {
+  for (size_t area_count : {1, 2, 3}) {
+    const auto suffix = std::to_string(area_count);
+    auto src_path = (test_temp_dir / ("bv_boundary_src_" + suffix + ".lvs")).string();
+    auto dst_path = (test_temp_dir / ("bv_boundary_dst_" + suffix + ".lvs")).string();
+    auto src_storage = Storage::create(src_path.c_str());
+    auto dst_storage = Storage::create(dst_path.c_str());
+    auto src_db = src_storage->open<Storage::ReplicationDB>("test");
+    auto dst_db = dst_storage->open<Storage::ReplicationDB>("test");
+    const size_t size = area_count * DBImpl::Traits::AREA_SIZE - sizeof(_FreeKey);
+    const std::vector<char> value(size, 'B');
+    {
+      auto cursor = src_db.cursor();
+      cursor.start_transaction();
+      cursor.find(Slice("big"));
+      cursor.value(Slice(value.data(), value.size()));
+      cursor.commit();
+    }
+    wait_for_hashing(src_db._internal());
+    TestTransport s2r, r2s;
+    s2r.set_peer(&r2s);
+    r2s.set_peer(&s2r);
+    TestEvents se, re;
+    SenderFSM sender(src_db._internal());
+    ReceiverFSM receiver(dst_db._internal());
+    receiver.begin(&r2s, &re);
+    sender.begin(&s2r, &se);
+    run_protocol(sender, receiver, s2r, r2s, 2000);
+    BOOST_REQUIRE_MESSAGE(!re.errored, re.error_reason);
+    BOOST_REQUIRE(se.completed);
+    BOOST_REQUIRE(re.completed);
+    auto cursor = dst_db.cursor();
+    cursor.find(Slice("big"));
+    BOOST_REQUIRE(cursor.is_valid());
+    BOOST_REQUIRE_EQUAL(cursor.value().size(), value.size());
+    BOOST_CHECK_EQUAL_COLLECTIONS(cursor.value().data(),
+                                  cursor.value().data() + value.size(),
+                                  value.begin(), value.end());
+  }
+}
+
 BOOST_FIXTURE_TEST_CASE(test_big_value_with_small_interleaved,
                         ReplicationFixture) {
   auto src_path = (test_temp_dir / "bv_interleave_src.lvs").string();

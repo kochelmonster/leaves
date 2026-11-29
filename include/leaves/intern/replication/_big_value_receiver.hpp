@@ -129,14 +129,16 @@ struct _BigValueReceiver {
               "Big value total size exceeds limit"};
     }
 
-    uint64_t alloc_size_64 =
-        ((total_aligned_size + AREA_SIZE - 1) / AREA_SIZE) * AREA_SIZE;
-    if (alloc_size_64 > SIZE_MAX) {
+    if (total_aligned_size > SIZE_MAX - sizeof(Area) - (AREA_SIZE - 1)) {
       return {ReplicationError::RESOURCE_LIMIT,
               "Big value allocation overflow"};
     }
+    // Persistent areas reserve their header before the streamed value chunks.
+    uint64_t alloc_size_64 =
+        ((total_aligned_size + sizeof(Area) + AREA_SIZE - 1) / AREA_SIZE) *
+        AREA_SIZE;
     size_t alloc_size = static_cast<size_t>(alloc_size_64);
-    if (alloc_size <= AREA_SIZE) {
+    if (total_aligned_size <= AREA_SIZE) {
       // Small transfer: store data in temporary in-memory area and defer
       // allocation to merge-time copy.
       _using_tmp_area = true;
