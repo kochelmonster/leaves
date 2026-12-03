@@ -118,6 +118,42 @@ struct _Merger {
   using src_offset_e = typename SrcTransition::offset_e;
   using BigMemory = typename CursorDst::BigMemory;
 
+  struct _BranchBuilder {
+    offset_e* _offsets;
+    uint32_t _bitmap[8]{};
+    uint16_t _count = 0;
+    uint8_t _upper;
+    bool _has_none = false;
+
+    explicit _BranchBuilder(offset_e* offsets, uint8_t upper = 0)
+        : _offsets(offsets), _upper(upper) {
+      _offsets[TrieNode::NONE] = offset_e();
+    }
+
+    void add(int key, const offset_e& offset) {
+      assert(!contains(key));
+      _offsets[key] = offset;
+      ++_count;
+      if (key == TrieNode::NONE) {
+        _has_none = true;
+        return;
+      }
+
+      _upper |= 1u << TrieNode::branch_bits_group(key);
+      _bitmap[key >> 5] |= uint32_t(1) << (key & 31);
+    }
+
+    bool contains(int key) const {
+      if (key == TrieNode::NONE) return _has_none;
+      return (_bitmap[key >> 5] & (uint32_t(1) << (key & 31))) != 0;
+    }
+
+    offset_e* offsets() const { return _offsets; }
+    uint32_t* bitmap() { return _bitmap; }
+    uint16_t count() const { return _count; }
+    uint8_t upper() const { return _upper; }
+  };
+
   static constexpr bool _has_may_add_leaf = !std::is_same_v<decltype(&MergePolicy::may_add_leaf), decltype(&StandardMergePolicy::may_add_leaf)>;
   static constexpr bool _has_may_add_trie = !std::is_same_v<decltype(&MergePolicy::may_add_trie), decltype(&StandardMergePolicy::may_add_trie)>;
   static constexpr bool _has_may_overwrite = !std::is_same_v<decltype(&MergePolicy::may_overwrite), decltype(&StandardMergePolicy::may_overwrite)>;
@@ -391,38 +427,28 @@ struct _Merger {
         }
       }
 
-      // Collect surviving children into a flat offset array
-      // +1 offset so offsets_buf[-1] (NONE) is valid
       offset_e offsets_raw[TrieNode::MAX_BRANCH_COUNT];
-      offset_e* offsets_buf = &offsets_raw[1];
-      offsets_buf[TrieNode::NONE] = offset_e();
-      int surviving = 0;
-      uint8_t upper = 0;
-      uint32_t branch_bitmap[8] = {};
+      _BranchBuilder branches(&offsets_raw[1]);
       size_t branch_index = 0;
       src_trie->for_each_branch([&](int k, auto* src_off) {
         prefetch_source_branch_window(src_trie, src_off, branch_index++);
         offset_e child_offset;
         if (selective_deep_copy_subtree(src_off, &child_offset, current_key)) {
-          offsets_buf[k] = child_offset;
-          surviving++;
-          if (k != SrcTrieNode::NONE) {
-            upper |= (1u << TrieNode::branch_bits_group(k));
-            branch_bitmap[k >> 5] |= uint32_t(1) << (k & 31);
-          }
+          branches.add(k, child_offset);
         }
       });
 
       current_key.resize(saved_key_len);
 
-      if (!surviving) {
+      if (!branches.count()) {
         return;  // nothing from source survived may_add
       }
 
       // Build suffix trie from survivors
       trie_ptr suffix_trie =
-          alloc_node<trie_ptr>(TrieNode::size(suffix_prefix.size(), surviving));
-      suffix_trie->create(suffix_prefix, offsets_buf, branch_bitmap, upper);
+          alloc_node<trie_ptr>(TrieNode::size(suffix_prefix.size(), branches.count()));
+      suffix_trie->create(suffix_prefix, branches.offsets(), branches.bitmap(),
+                          branches.upper());
 
       // Compute _hash for suffix_trie - children have valid hashes from deep copy
       handler.after_trie_merged(suffix_trie, dst_cursor._db);
@@ -453,37 +479,25 @@ struct _Merger {
       // copy all other src branches.
 
       offset_e offsets_raw[TrieNode::MAX_BRANCH_COUNT];
-      offset_e* offsets_buf = &offsets_raw[1];
-      offsets_buf[TrieNode::NONE] = offset_e();
-      int branch_count = 1;  // key1 branch
+      _BranchBuilder branches(&offsets_raw[1]);
+      branches.add(key1, child1);
 
-      offsets_buf[key1] = child1;
-      uint32_t branch_bitmap[8] = {};
-
-      // Selectively deep copy all other src branches, count survivors inline
-      uint8_t upper = (key1 != TrieNode::NONE) ? (1u << TrieNode::branch_bits_group(key1)) : 0;
-      if (key1 != TrieNode::NONE) {
-        branch_bitmap[key1 >> 5] |= uint32_t(1) << (key1 & 31);
-      }
+      // Selectively deep copy all other src branches.
       size_t branch_index = 0;
       src_trie->for_each_branch([&](int k, auto* src_off) {
         prefetch_source_branch_window(src_trie, src_off, branch_index++);
         if (k == key1) return;
         offset_e child_offset;
         if (selective_deep_copy_subtree(src_off, &child_offset, current_key)) {
-          offsets_buf[k] = child_offset;
-          branch_count++;
-          if (k != SrcTrieNode::NONE) {
-            upper |= (1u << TrieNode::branch_bits_group(k));
-            branch_bitmap[k >> 5] |= uint32_t(1) << (k & 31);
-          }
+          branches.add(k, child_offset);
         }
       });
 
       Slice prefix(current_key.data() + dst.keypos, dst.prefix);
       trie_ptr new_trie =
-          alloc_node<trie_ptr>(TrieNode::size(prefix.size(), branch_count));
-      new_trie->create(prefix, offsets_buf, branch_bitmap, upper);
+          alloc_node<trie_ptr>(TrieNode::size(prefix.size(), branches.count()));
+      new_trie->create(prefix, branches.offsets(), branches.bitmap(),
+                       branches.upper());
 
       dst.trie() = new_trie;
       dst.update_trie_offset();
@@ -513,35 +527,22 @@ struct _Merger {
     // structure, and selectively copy src's existing branches.
     {
       offset_e offsets_raw[TrieNode::MAX_BRANCH_COUNT];
-      offset_e* offsets_buf = &offsets_raw[1];
-      offsets_buf[TrieNode::NONE] = offset_e();
-      int branch_count = 1;  // key1 branch
-
-      offsets_buf[key1] = child1;
-      uint32_t branch_bitmap[8] = {};
-      if (key1 != TrieNode::NONE) {
-        branch_bitmap[key1 >> 5] |= uint32_t(1) << (key1 & 31);
-      }
-
-      uint8_t upper = (key1 != TrieNode::NONE) ? (1u << TrieNode::branch_bits_group(key1)) : 0;
+      _BranchBuilder branches(&offsets_raw[1]);
+      branches.add(key1, child1);
       size_t branch_index = 0;
       src_trie->for_each_branch([&](int k, auto* src_off) {
         prefetch_source_branch_window(src_trie, src_off, branch_index++);
         offset_e child_offset;
         if (selective_deep_copy_subtree(src_off, &child_offset, current_key)) {
-          offsets_buf[k] = child_offset;
-          branch_count++;
-          if (k != SrcTrieNode::NONE) {
-            upper |= (1u << TrieNode::branch_bits_group(k));
-            branch_bitmap[k >> 5] |= uint32_t(1) << (k & 31);
-          }
+          branches.add(k, child_offset);
         }
       });
 
       Slice prefix(current_key.data() + dst.keypos, dst.prefix);
       trie_ptr new_trie =
-          alloc_node<trie_ptr>(TrieNode::size(prefix.size(), branch_count));
-      new_trie->create(prefix, offsets_buf, branch_bitmap, upper);
+          alloc_node<trie_ptr>(TrieNode::size(prefix.size(), branches.count()));
+      new_trie->create(prefix, branches.offsets(), branches.bitmap(),
+                       branches.upper());
 
       dst.trie() = new_trie;
       dst.update_trie_offset();
@@ -571,33 +572,25 @@ struct _Merger {
       // a correctly-sized suffix trie from survivors only.
 
       offset_e offsets_raw[TrieNode::MAX_BRANCH_COUNT];
-      offset_e* offsets_buf = &offsets_raw[1];
-      offsets_buf[TrieNode::NONE] = offset_e();
-      int surviving = 0;
-      uint8_t upper = 0;
-      uint32_t branch_bitmap[8] = {};
+      _BranchBuilder branches(&offsets_raw[1]);
       size_t branch_index = 0;
       src_trie->for_each_branch([&](int k, auto* src_off) {
         prefetch_source_branch_window(src_trie, src_off, branch_index++);
         offset_e child_offset;
         if (selective_deep_copy_subtree(src_off, &child_offset, current_key)) {
-          offsets_buf[k] = child_offset;
-          surviving++;
-          if (k != SrcTrieNode::NONE) {
-            upper |= (1u << TrieNode::branch_bits_group(k));
-            branch_bitmap[k >> 5] |= uint32_t(1) << (k & 31);
-          }
+          branches.add(k, child_offset);
         }
       });
 
-      if (!surviving) return;  // nothing from source survived may_add
+      if (!branches.count()) return;  // nothing from source survived may_add
 
       Slice suffix_prefix(
           (const char*)&src_trie->prefix()[src_trie->prefix_len() - suffix_len],
           suffix_len);
       trie_ptr suffix_trie =
-          alloc_node<trie_ptr>(TrieNode::size(suffix_prefix.size(), surviving));
-      suffix_trie->create(suffix_prefix, offsets_buf, branch_bitmap, upper);
+          alloc_node<trie_ptr>(TrieNode::size(suffix_prefix.size(), branches.count()));
+      suffix_trie->create(suffix_prefix, branches.offsets(), branches.bitmap(),
+                          branches.upper());
 
       uint16_t loffset;
       trie_ptr new_trie =
@@ -619,10 +612,8 @@ struct _Merger {
     // Merge children of both tries into a flat offset array.
     // Shared branches are merged recursively after building the new trie.
 
-    // +1 offset so offsets_buf[-1] (NONE) is valid
     offset_e* offsets_buf = _branch_offsets.data() + 1;
-    offsets_buf[TrieNode::NONE] = offset_e();
-    uint32_t branch_bitmap[8] = {};
+    _BranchBuilder branches(offsets_buf, dst_trie->_branch_bits_index);
 
     struct SharedBranch {
       int key;
@@ -631,43 +622,29 @@ struct _Merger {
     };
     SharedBranch shared[257];
     int shared_count = 0;
-    int branch_count = 0;
-    uint8_t upper = dst_trie->_branch_bits_index;
-
     // Copy all dst branches (they all survive)
     dst_trie->for_each_branch([&](int k, auto* off) {
-      offsets_buf[k] = *off;
-      branch_count++;
-      if (k != TrieNode::NONE) {
-        branch_bitmap[k >> 5] |= uint32_t(1) << (k & 31);
-      }
+      branches.add(k, *off);
     });
 
-    // Process src branches: record shared for later merge, selectively copy
-    // src-only. Count src-only survivors inline to avoid a second bitmap walk.
+    // Record shared branches for later merge and add surviving source-only
+    // branches directly to the builder.
     size_t source_branch_index = 0;
     src_trie->for_each_branch([&](int k, auto* src_off) {
-      prefetch_source_branch_window(src_trie, src_off,
-                source_branch_index++);
-        const bool in_destination = k == TrieNode::NONE ? dst_trie->has_none()
-          : (branch_bitmap[k >> 5] & (uint32_t(1) << (k & 31))) != 0;
-        if (in_destination) {
-        // Shared branch — merge recursively later (skip incomplete src)
+      prefetch_source_branch_window(src_trie, src_off, source_branch_index++);
+      const bool in_destination = branches.contains(k);
+      if (in_destination) {
+        // Shared branch — merge recursively later (skip incomplete src).
         if (*src_off != 0) {
           shared[shared_count++] = {
               k, src_off,
-              offsets_buf[k].raw()};
+              branches.offsets()[k].raw()};
         }
       } else {
         // Src-only — selectively deep copy
         offset_e child_offset;
         if (selective_deep_copy_subtree(src_off, &child_offset, current_key)) {
-          offsets_buf[k] = child_offset;
-          branch_count++;
-          if (k != SrcTrieNode::NONE) {
-            branch_bitmap[k >> 5] |= uint32_t(1) << (k & 31);
-            upper |= (1u << TrieNode::branch_bits_group(k));
-          }
+          branches.add(k, child_offset);
         }
       }
     });
@@ -676,14 +653,16 @@ struct _Merger {
     Slice prefix((const char*)dst_trie->prefix(), dst_trie->prefix_len());
     using PageHeader = typename Traits::PageHeader;
     page_ptr destination_page = dst_trie - sizeof(PageHeader);
-    const bool reuse = branch_count == dst_trie->branch_count() &&
+    const bool reuse = branches.count() == dst_trie->branch_count() &&
                        !destination_page->needs_cow(dst_cursor._db);
     trie_ptr new_trie = dst_trie;
     if (reuse) {
       dst_cursor._db->make_dirty(new_trie);
     } else {
-      new_trie = alloc_node<trie_ptr>(DstTrieNode::size(prefix.size(), branch_count));
-      new_trie->create(prefix, offsets_buf, branch_bitmap, upper);
+      new_trie =
+          alloc_node<trie_ptr>(DstTrieNode::size(prefix.size(), branches.count()));
+      new_trie->create(prefix, branches.offsets(), branches.bitmap(),
+                       branches.upper());
       dst.trie() = new_trie;
       dst.update_trie_offset();
     }
@@ -871,23 +850,14 @@ struct _Merger {
 
   bool clean_filtered_trie(trie_ptr& trie) {
     offset_e offsets_raw[TrieNode::MAX_BRANCH_COUNT];
-    offset_e* offsets = &offsets_raw[1];
-    offsets[TrieNode::NONE] = offset_e();
-    uint32_t branch_bitmap[8] = {};
-    uint16_t surviving = 0;
-    uint8_t branch_bits_index = 0;
+    _BranchBuilder branches(&offsets_raw[1]);
 
     trie->for_each_branch([&](int key, auto* child) {
       if (*child == 0) return;
-      offsets[key] = *child;
-      surviving++;
-      if (key != TrieNode::NONE) {
-        branch_bits_index |= 1u << TrieNode::branch_bits_group(key);
-        branch_bitmap[key >> 5] |= uint32_t(1) << (key & 31);
-      }
+      branches.add(key, *child);
     });
 
-    if (!surviving) {
+    if (!branches.count()) {
       free_node(trie);
       return false;
     }
@@ -898,7 +868,8 @@ struct _Merger {
     page_ptr new_page = dst_cursor._db->alloc_slot(old_page->slot_id);
     new_page->used = old_page->used;
     trie_ptr cleaned = new_page + sizeof(PageHeader);
-    cleaned->create(prefix, offsets, branch_bitmap, branch_bits_index);
+    cleaned->create(prefix, branches.offsets(), branches.bitmap(),
+                    branches.upper());
     free_node(trie);
     trie = cleaned;
     return true;
