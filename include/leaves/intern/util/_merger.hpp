@@ -67,6 +67,7 @@ struct StandardMergePolicy {
   // Storage for the _BigValue returned by migrate_big_value
   mutable _BigValue _big_value_storage;
 
+  // Copy a source big value into destination storage and return its descriptor.
   template <typename LeafNode, typename SrcCursor, typename DstCursor>
   MigratedValue migrate_big_value(LeafNode& leaf, SrcCursor& src_cursor,
                                   DstCursor& dst_cursor) {
@@ -163,16 +164,18 @@ struct _Merger {
   MergePolicy& handler;
   std::array<offset_e, TrieNode::MAX_BRANCH_COUNT> _branch_offsets{};
 
+  // Bind the cursors and policy used throughout this merge.
   _Merger(CursorDst& dest, CursorSrc& src, MergePolicy& handler)
       : dst_cursor(dest), src_cursor(src), handler(handler) {}
 
 
+  // Allocate a destination node of the requested pointer type and size.
   template <typename NodePtr>
   NodePtr alloc_node(uint16_t node_size) {
     return dst_cursor._db->template alloc_node<NodePtr>(node_size);
   }
 
-  // Free node by computing PageHeader pointer
+  // Free a destination node and, for a big leaf, its value through the policy.
   template <typename NodePtr>
   void free_node(NodePtr& node) {
     using PageHeader = typename Traits::PageHeader;
@@ -190,6 +193,8 @@ struct _Merger {
     dst_cursor._db->free(page);
   }
 
+  // Create a destination leaf with the supplied key suffix and source value.
+  // Big values are migrated through the policy before the leaf is allocated.
   leaf_ptr fill_leaf(const Slice& key, SrcLeafNode& src_leaf) {
     Slice src_value;
     bool is_big = false;
@@ -215,12 +220,14 @@ struct _Merger {
     return leaf;
   }
 
+  // Resolve a source offset using the source database's addressing rules.
   template <typename T>
   typename SrcTraits::template Pointer<T> resolve_src(
       const src_offset_e* offset_ptr) {
     return src_cursor._db->template resolve<T>(offset_ptr);
   }
 
+  // Prefetch a window of source branch offsets during sequential traversal.
   template <typename SrcTriePtr, typename SrcOffset>
   void prefetch_source_branch_window(const SrcTriePtr& src_trie,
                                     SrcOffset* src_child,
@@ -239,16 +246,19 @@ struct _Merger {
     }
   }
 
+  // Resolve a destination offset to a node pointer.
   template <typename T>
   typename Traits::template Pointer<T> resolve_dst(const offset_e* offset_ptr) {
     return dst_cursor._db->template resolve<T>(offset_ptr);
   }
 
+  // Convert a destination node pointer to its database offset.
   template <typename T>
   offset_t resolve_offset(T ptr) {
     return dst_cursor._db->resolve(ptr);
   }
 
+  // Merge the source cursor's current subtree into the destination.
   void exec() {
     // Pre-init BigMemory to avoid lazy-init race
     dst_cursor.get_bigmemory();
@@ -257,6 +267,8 @@ struct _Merger {
     merge_node(current_key);
   }
 
+  // Locate the current source node in the destination and dispatch its merge.
+  // current_key holds the path to the source node's parent on entry.
   void merge_node(std::string& current_key) {
     if (!src_cursor.stack.size) return;
     size_t size = current_key.size();
@@ -305,6 +317,7 @@ struct _Merger {
     src_cursor.pop();
   }
 
+  // Overwrite a matching destination leaf or split it at the divergent prefix.
   void merge_leaf_node(typename CursorDst::Transition& dst,
                        typename CursorSrc::Transition& src,
                        std::string& current_key) {
@@ -327,23 +340,26 @@ struct _Merger {
       // parent path. The dst leaf already sits in the correct slot with the
       // correct suffix length.
       leaf_ptr new_leaf = fill_leaf(dst_leaf->key(), *src_leaf);
-      *dst.offset = resolve_offset(new_leaf);
-      free_node(dst_leaf);
+      leaf_ptr old_leaf = dst_leaf;
+      dst_leaf = new_leaf;
+      dst.update_leaf_offset();
+      free_node(old_leaf);
       return;
     }
 
-    // Not an exact match — need to create reduced copy for split
-    leaf_ptr new_leaf = dst_leaf;
-    if (dst.prefix) {
-      new_leaf = _Inserter(&dst, 0).copy_reduced_leaf(dst.prefix, dst_leaf);
-      free_node(dst_leaf);
-    }
-
-    resolve_divergence(dst, src,
-                       new_leaf->key_size ? new_leaf->data[0] : TrieNode::NONE,
-                       resolve_offset(new_leaf), current_key);
+    int key = dst.prefix < dst_leaf->key_size
+                  ? dst_leaf->data[dst.prefix]
+                  : TrieNode::NONE;
+    resolve_divergence(dst, src, key, [&]() {
+      if (!dst.prefix) return resolve_offset(dst_leaf);
+      _Inserter inserter(&dst, 0);
+      leaf_ptr copy = inserter.copy_reduced_leaf(dst.prefix, dst_leaf);
+      inserter.free_node(dst_leaf);
+      return resolve_offset(copy);
+    }, current_key);
   }
 
+  // Merge into a matching destination trie or split its divergent prefix.
   void merge_trie_node(typename CursorDst::Transition& dst,
                        typename CursorSrc::Transition& src,
                        std::string& current_key) {
@@ -354,204 +370,172 @@ struct _Merger {
     if (suffix_len == 0) {
       merge_into_trie(dst, src, current_key);
     } else {
-      trie_ptr new_trie =
-          alloc_node<trie_ptr>(dst_trie->changed_len(suffix_len));
-      new_trie->create(*dst_trie,
-                       Slice(&dst_trie->prefix()[dst.prefix], suffix_len));
-      free_node(dst_trie);
-      assert(new_trie->prefix_len() > 0);
-      resolve_divergence(dst, src, new_trie->prefix()[0],
-                         resolve_offset(new_trie), current_key);
+      int key = dst_trie->prefix()[dst.prefix];
+      resolve_divergence(dst, src, key, [&]() {
+        trie_ptr new_trie =
+            alloc_node<trie_ptr>(dst_trie->changed_len(suffix_len));
+        new_trie->create(*dst_trie,
+                         Slice(&dst_trie->prefix()[dst.prefix], suffix_len));
+        free_node(dst_trie);
+        return resolve_offset(new_trie);
+      }, current_key);
     }
   }
 
+  // Join divergent source and destination paths, filtering source nodes first.
+  // prepare_child defers rewriting the destination until a split is needed.
+  template <typename PrepareChild>
   void resolve_divergence(typename CursorDst::Transition& dst,
                           typename CursorSrc::Transition& src, int key1,
-                          offset_t child1, std::string& current_key) {
+                          PrepareChild&& prepare_child, std::string& current_key) {
     uint16_t split_pos = dst.keypos + dst.prefix;
     assert(split_pos >= src.keypos);
     uint16_t src_split_pos = split_pos - src.keypos;
     assert(src_split_pos < 256);
 
     if (src.is_leaf()) {
-      int key = split_pos < current_key.size() ? (uint8_t)current_key[split_pos]
-                                               : TrieNode::NONE;
-      auto& src_leaf = src.leaf();
-      assert(src_leaf->key_size >= src_split_pos);
-      uint8_t suffix_len = src_leaf->key_size - src_split_pos;
-
-      Slice src_value(src_leaf->value());
-      if (!handler.may_add_leaf(current_key, src_value, src_leaf->is_big()))
-        return;  // rejected
-
-      trie_ptr new_trie =
-          alloc_node<trie_ptr>(TrieNode::size(src_split_pos, key1, key));
-      auto idxs = new_trie->create(
-          Slice(current_key.data() + dst.keypos, dst.prefix), key1, key);
-      new_trie->branch_offsets()[idxs.first] = child1;
-      dst.trie() = new_trie;
-      dst.link_idx = idxs.second;
-      dst.update_trie_offset();
-
-      leaf_ptr new_leaf = fill_leaf(
-          Slice(&src_leaf->data[src_split_pos], suffix_len), *src_leaf);
-      *dst.link() = resolve_offset(new_leaf);
-
-      // Compute _hash for the new trie - both children have valid hashes
-      handler.after_trie_merged(new_trie, dst_cursor._db);
-      return;
-    }
-
-    if (split_pos < current_key.size()) {
-      assert(src.is_trie());
-      int key = (uint8_t)current_key[split_pos];
-
-      // A new trie with two branches for the old dst and the new src
-      // But first, selectively copy the src side — if nothing survives
-      // may_add, we skip the split entirely.
-
-      // src is a trie — selectively copy children and build a suffix trie
-      // with only survivors
-      auto& src_trie = src.trie();
-      assert(src_trie->prefix_len() >= src_split_pos);
-      uint8_t suffix_len = src_trie->prefix_len() - src_split_pos;
-      Slice suffix_prefix((const char*)&src_trie->prefix()[src_split_pos],
-                          suffix_len);
-
-      size_t saved_key_len = current_key.size();
-      if constexpr (_has_may_add_trie) {
-        // current_key already has the full src prefix (appended by merge_node),
-        // so it's the correct key for may_add_trie without further appending.
-        if (!handler.may_add_trie(current_key)) {
-          return;
-        }
-      }
-
-      offset_e offsets_raw[TrieNode::MAX_BRANCH_COUNT];
-      _BranchBuilder branches(&offsets_raw[1]);
-      size_t branch_index = 0;
-      src_trie->for_each_branch([&](int k, auto* src_off) {
-        prefetch_source_branch_window(src_trie, src_off, branch_index++);
-        offset_e child_offset;
-        if (selective_deep_copy_subtree(src_off, &child_offset, current_key)) {
-          branches.add(k, child_offset);
-        }
-      });
-
-      current_key.resize(saved_key_len);
-
-      if (!branches.count()) {
-        return;  // nothing from source survived may_add
-      }
-
-      // Build suffix trie from survivors
-      trie_ptr suffix_trie =
-          alloc_node<trie_ptr>(TrieNode::size(suffix_prefix.size(), branches.count()));
-      suffix_trie->create(suffix_prefix, branches.offsets(), branches.bitmap(),
-                          branches.upper());
-
-      // Compute _hash for suffix_trie - children have valid hashes from deep copy
-      handler.after_trie_merged(suffix_trie, dst_cursor._db);
-
-      trie_ptr new_trie =
-          alloc_node<trie_ptr>(TrieNode::size(src_split_pos, key1, key));
-      auto idxs = new_trie->create(
-          Slice(current_key.data() + dst.keypos, dst.prefix), key1, key);
-      new_trie->branch_offsets()[idxs.first] = child1;
-      dst.trie() = new_trie;
-      dst.link_idx = idxs.second;
-      dst.update_trie_offset();
-      *dst.link() = resolve_offset(suffix_trie);
-
-      // Compute _hash for new_trie - child1 and suffix_trie have valid hashes
-      handler.after_trie_merged(new_trie, dst_cursor._db);
-      return;
-    }
-
-    assert(src.is_trie());
-    assert(split_pos == current_key.size());
-    // the whole prefix of the src == dst.prefix
-
-    auto src_trie = src.trie();
-    if ((src_trie->isset)(key1)) {
-      // Src trie has a branch matching the dst child's key.
-      // We need to merge that branch recursively, and selectively
-      // copy all other src branches.
-
-      offset_e offsets_raw[TrieNode::MAX_BRANCH_COUNT];
-      _BranchBuilder branches(&offsets_raw[1]);
-      branches.add(key1, child1);
-
-      // Selectively deep copy all other src branches.
-      size_t branch_index = 0;
-      src_trie->for_each_branch([&](int k, auto* src_off) {
-        prefetch_source_branch_window(src_trie, src_off, branch_index++);
-        if (k == key1) return;
-        offset_e child_offset;
-        if (selective_deep_copy_subtree(src_off, &child_offset, current_key)) {
-          branches.add(k, child_offset);
-        }
-      });
-
-      Slice prefix(current_key.data() + dst.keypos, dst.prefix);
-      trie_ptr new_trie =
-          alloc_node<trie_ptr>(TrieNode::size(prefix.size(), branches.count()));
-      new_trie->create(prefix, branches.offsets(), branches.bitmap(),
-                       branches.upper());
-
-      dst.trie() = new_trie;
-      dst.update_trie_offset();
-
-      // Recursively merge the shared branch (skip if src offset is incomplete)
-      if (*src_trie->branch_offset(key1) != 0) {
-        src_cursor.current_key.resize(current_key.size());
-        src_cursor.push(src_trie->branch_offset(key1));
-        // Trim to new_trie's parent so _find() re-traverses from there.
-        // stack.clear() would work too but traverses from root; trimming to
-        // the parent avoids the O(depth) ancestor walk while still correctly
-        // handling NONE branches (0-byte suffixes) that keep_stack() would
-        // otherwise shortcut past.
-        size_t _stack_before = dst_cursor.stack.size - 1;
-        size_t _keypos = dst.keypos;
-        dst_cursor.stack.clear(_stack_before);
-        dst_cursor.current_key.resize(_keypos);
-        merge_node(current_key);
-      }
-
-      // Compute _hash for new_trie - all children now have valid hashes
-      handler.after_trie_merged(new_trie, dst_cursor._db);
-      return;
-    }
-
-    // Src trie does not have key1 — add key1 as a new branch in src's
-    // structure, and selectively copy src's existing branches.
-    {
-      offset_e offsets_raw[TrieNode::MAX_BRANCH_COUNT];
-      _BranchBuilder branches(&offsets_raw[1]);
-      branches.add(key1, child1);
-      size_t branch_index = 0;
-      src_trie->for_each_branch([&](int k, auto* src_off) {
-        prefetch_source_branch_window(src_trie, src_off, branch_index++);
-        offset_e child_offset;
-        if (selective_deep_copy_subtree(src_off, &child_offset, current_key)) {
-          branches.add(k, child_offset);
-        }
-      });
-
-      Slice prefix(current_key.data() + dst.keypos, dst.prefix);
-      trie_ptr new_trie =
-          alloc_node<trie_ptr>(TrieNode::size(prefix.size(), branches.count()));
-      new_trie->create(prefix, branches.offsets(), branches.bitmap(),
-                       branches.upper());
-
-      dst.trie() = new_trie;
-      dst.update_trie_offset();
-
-      // Compute _hash for new_trie - all children have valid hashes
-      handler.after_trie_merged(new_trie, dst_cursor._db);
+      merge_divergent_leaf(dst, src, key1, src_split_pos, prepare_child,
+                           current_key);
+    } else if (split_pos < current_key.size()) {
+      merge_divergent_trie(dst, src, key1, src_split_pos, prepare_child,
+                           current_key);
+    } else {
+      assert(split_pos == current_key.size());
+      merge_divergent_matching_prefix(dst, src, key1, prepare_child,
+                                      current_key);
     }
   }
 
+  // Split around an accepted source leaf and the existing destination child.
+  template <typename PrepareChild>
+  void merge_divergent_leaf(typename CursorDst::Transition& dst,
+                            typename CursorSrc::Transition& src, int key1,
+                            uint16_t src_split_pos, PrepareChild& prepare_child,
+                            std::string& current_key) {
+    uint16_t split_pos = dst.keypos + dst.prefix;
+    int key = split_pos < current_key.size() ? (uint8_t)current_key[split_pos]
+                                             : TrieNode::NONE;
+    auto& src_leaf = src.leaf();
+    assert(src_leaf->key_size >= src_split_pos);
+    uint8_t suffix_len = src_leaf->key_size - src_split_pos;
+
+    Slice src_value(src_leaf->value());
+    if (!handler.may_add_leaf(current_key, src_value, src_leaf->is_big()))
+      return;
+
+    offset_t child1 = prepare_child();
+    trie_ptr new_trie =
+        alloc_node<trie_ptr>(TrieNode::size(src_split_pos, key1, key));
+    auto idxs = new_trie->create(
+        Slice(current_key.data() + dst.keypos, dst.prefix), key1, key);
+    new_trie->branch_offsets()[idxs.first] = child1;
+    dst.trie() = new_trie;
+    dst.link_idx = idxs.second;
+    dst.update_trie_offset();
+
+    leaf_ptr new_leaf = fill_leaf(
+        Slice(&src_leaf->data[src_split_pos], suffix_len), *src_leaf);
+    *dst.link() = resolve_offset(new_leaf);
+    handler.after_trie_merged(new_trie, dst_cursor._db);
+  }
+
+  // Split a divergent source trie after filtering its subtree.
+  template <typename PrepareChild>
+  void merge_divergent_trie(typename CursorDst::Transition& dst,
+                            typename CursorSrc::Transition& src, int key1,
+                            uint16_t src_split_pos, PrepareChild& prepare_child,
+                            std::string& current_key) {
+    uint16_t split_pos = dst.keypos + dst.prefix;
+    int key = (uint8_t)current_key[split_pos];
+    auto& src_trie = src.trie();
+    assert(src_trie->prefix_len() >= src_split_pos);
+    uint8_t suffix_len = src_trie->prefix_len() - src_split_pos;
+    Slice suffix_prefix((const char*)&src_trie->prefix()[src_split_pos],
+                        suffix_len);
+
+    size_t saved_key_len = current_key.size();
+    if constexpr (_has_may_add_trie) {
+      if (!handler.may_add_trie(current_key)) return;
+    }
+
+    offset_e offsets_raw[TrieNode::MAX_BRANCH_COUNT];
+    _BranchBuilder branches(&offsets_raw[1]);
+    size_t branch_index = 0;
+    src_trie->for_each_branch([&](int k, auto* src_off) {
+      prefetch_source_branch_window(src_trie, src_off, branch_index++);
+      offset_e child_offset;
+      if (selective_deep_copy_subtree(src_off, &child_offset, current_key)) {
+        branches.add(k, child_offset);
+      }
+    });
+
+    current_key.resize(saved_key_len);
+    if (!branches.count()) return;
+
+    trie_ptr suffix_trie =
+        alloc_node<trie_ptr>(TrieNode::size(suffix_prefix.size(), branches.count()));
+    suffix_trie->create(suffix_prefix, branches.offsets(), branches.bitmap(),
+                        branches.upper());
+    handler.after_trie_merged(suffix_trie, dst_cursor._db);
+
+    offset_t child1 = prepare_child();
+    trie_ptr new_trie =
+        alloc_node<trie_ptr>(TrieNode::size(src_split_pos, key1, key));
+    auto idxs = new_trie->create(
+        Slice(current_key.data() + dst.keypos, dst.prefix), key1, key);
+    new_trie->branch_offsets()[idxs.first] = child1;
+    dst.trie() = new_trie;
+    dst.link_idx = idxs.second;
+    dst.update_trie_offset();
+    *dst.link() = resolve_offset(suffix_trie);
+    handler.after_trie_merged(new_trie, dst_cursor._db);
+  }
+
+  // Combine a source trie whose prefix ends at the destination split.
+  template <typename PrepareChild>
+  void merge_divergent_matching_prefix(
+      typename CursorDst::Transition& dst,
+      typename CursorSrc::Transition& src, int key1,
+      PrepareChild& prepare_child, std::string& current_key) {
+    auto src_trie = src.trie();
+    bool shared = (src_trie->isset)(key1);
+    offset_e offsets_raw[TrieNode::MAX_BRANCH_COUNT];
+    _BranchBuilder branches(&offsets_raw[1]);
+    branches.add(key1, prepare_child());
+
+    size_t branch_index = 0;
+    src_trie->for_each_branch([&](int k, auto* src_off) {
+      prefetch_source_branch_window(src_trie, src_off, branch_index++);
+      if (shared && k == key1) return;
+      offset_e child_offset;
+      if (selective_deep_copy_subtree(src_off, &child_offset, current_key)) {
+        branches.add(k, child_offset);
+      }
+    });
+
+    Slice prefix(current_key.data() + dst.keypos, dst.prefix);
+    trie_ptr new_trie =
+        alloc_node<trie_ptr>(TrieNode::size(prefix.size(), branches.count()));
+    new_trie->create(prefix, branches.offsets(), branches.bitmap(),
+                     branches.upper());
+    dst.trie() = new_trie;
+    dst.update_trie_offset();
+
+    // Revisit a shared branch from its parent, unless its source is incomplete.
+    if (shared && *src_trie->branch_offset(key1) != 0) {
+      src_cursor.current_key.resize(current_key.size());
+      src_cursor.push(src_trie->branch_offset(key1));
+      size_t stack_before = dst_cursor.stack.size - 1;
+      size_t keypos = dst.keypos;
+      dst_cursor.stack.clear(stack_before);
+      dst_cursor.current_key.resize(keypos);
+      merge_node(current_key);
+    }
+
+    handler.after_trie_merged(new_trie, dst_cursor._db);
+  }
+
+  // Add source branches to a matching destination trie and merge shared ones.
   void merge_into_trie(typename CursorDst::Transition& dst,
                        typename CursorSrc::Transition& src,
                        std::string& current_key) {
@@ -714,6 +698,7 @@ struct _Merger {
     if (!reuse) free_node(dst_trie);
   }
 
+  // Compare inline values; big values are never considered equal here.
   bool _same_inline_value(const LeafNode& destination, const SrcLeafNode& source) const {
     return !destination.is_big() && !source.is_big() &&
            destination.vsize() == source.vsize() &&
@@ -721,6 +706,8 @@ struct _Merger {
             std::memcmp(destination.vdata(), source.vdata(), destination.vsize()) == 0);
   }
 
+  // Handle matching leaf branches directly; return false when they need
+  // general merge traversal instead.
   bool _merge_shared_leaf(offset_e* destination, const src_offset_e* source,
                           std::string& current_key) {
     if (destination->type() != LEAF || source->type() != LEAF) return false;
@@ -746,6 +733,7 @@ struct _Merger {
     return true;
   }
 
+  // Add an accepted source leaf as a new branch of the destination trie.
   void merge_leaf_into_trie(typename CursorDst::Transition& dst,
                             typename CursorSrc::Transition& src,
                             int suffix_len, std::string& current_key) {
@@ -774,6 +762,8 @@ struct _Merger {
     handler.after_trie_merged(new_trie, dst_cursor._db);
   }
 
+  // Replace a destination trie with a copy containing an additional branch;
+  // return the new trie and write the new branch's index to loffset.
   typename CursorDst::Transition::trie_ptr expand_trie_with_branch(
       typename CursorDst::Transition::trie_ptr& dst_trie, int suffix_len,
       uint16_t* loffset, std::string& current_key) {
@@ -848,6 +838,7 @@ struct _Merger {
     return true;
   }
 
+  // Remove empty child links after filtering; free the trie if none survive.
   bool clean_filtered_trie(trie_ptr& trie) {
     offset_e offsets_raw[TrieNode::MAX_BRANCH_COUNT];
     _BranchBuilder branches(&offsets_raw[1]);
