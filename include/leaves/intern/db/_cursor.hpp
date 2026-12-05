@@ -874,6 +874,7 @@ struct _TransactionalCursor
       if (_bigmemory) _bigmemory->reset(&this->_txn->bigmem);
       this->stack.clear();
       _refind_buffer = this->current_key;
+      this->current_key.clear();
       this->find(_refind_buffer);
       return true;
     }
