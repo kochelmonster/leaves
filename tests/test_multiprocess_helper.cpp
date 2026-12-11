@@ -1,4 +1,5 @@
 #include "test_multiprocess_shared.hpp"
+#include "leaves/intern/replication/_big_value_receiver.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -53,6 +54,18 @@ int main(int argc, char** argv) {
     }
     if (action == "crash-during-transaction" && argc == 4) {
       mp_test::crash_during_transaction(parse_int(argv[2]), parse_int(argv[3]));
+    }
+    if (action == "crash-during-replication-staging" && argc == 2) {
+      auto storage = std::make_unique<mp_test::StorageImpl>(mp_test::MP_FILE);
+      auto* db = storage->open<leaves::_DB>("main");
+      leaves::_BigValueReceiver<mp_test::MainDB> receiver(db);
+      leaves::BigValueStartHeader start{};
+      start.count = 1;
+      start.total_aligned_size = mp_test::StorageImpl::AREA_SIZE + 4096;
+      if (receiver.begin(leaves::Slice(&start, sizeof(start))))
+        return 1;
+      storage->flush(true, true);
+      mp_test::abrupt_exit(mp_test::kCrashExitCode);
     }
     if (action == "recover-lost-areas-crash" && argc == 4) {
       mp_test::recover_lost_areas_crash(parse_int(argv[2]), parse_int(argv[3]));

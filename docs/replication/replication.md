@@ -45,6 +45,7 @@ Core components:
 - Sender and receiver FSMs
 - Replication protocol message definitions
 - Transfer trie serialization and chunk transfer support
+- Received-trie assembly and hash comparison
 - Merge and overwrite policy hooks
 
 Code anchors:
@@ -52,6 +53,7 @@ Code anchors:
 - [include/leaves/replication.hpp](/include/leaves/replication.hpp)
 - [include/leaves/intern/replication/_replication_fsm.hpp](/include/leaves/intern/replication/_replication_fsm.hpp)
 - [include/leaves/intern/replication/_replication_protocol.hpp](/include/leaves/intern/replication/_replication_protocol.hpp)
+- [include/leaves/intern/replication/_received_trie.hpp](/include/leaves/intern/replication/_received_trie.hpp)
 - [include/leaves/intern/replication/_transfer.hpp](/include/leaves/intern/replication/_transfer.hpp)
 - [include/leaves/intern/replication/_replication_db.hpp](/include/leaves/intern/replication/_replication_db.hpp)
 
@@ -65,6 +67,8 @@ deletions.
 - Hash tries: an additional replication hash cache is stored for both main and
   deletion tries and used for subtree hash comparison during sync.
 - Deletion entries store a timestamp and optional metadata.
+- A local write or reservation clears that key's local deletion marker in the
+  same transaction. Markers already replicated to other peers are unaffected.
 
 ### Deletion retention and purge
 
@@ -84,40 +88,55 @@ are listed in [Message exchange](#message-exchange).
 1. Source commits local changes and starts a sender session.
 2. Sender and receiver progress through the pipeline phases in deterministic
    order.
-3. Receiver buffers incoming phase data and may commit intermediate fractions
-   when memory pressure requires it.
-4. On completion, receiver merges and commits pending data atomically.
+3. Receiver stages incoming records in temporary databases in its storage.
+4. On completion, receiver merges and commits staged data atomically.
 5. Both sides finalize the session or transition to `ERR` if a protocol/runtime
    error occurs.
 
 ## Replication pipeline
 
-![Replication pipeline sequence](replication-pipeline.svg)
-
 The pipeline is the canonical flow for one replication session.
 
-It has three explicit phases:
+For the default main-trie session, the sender performs these steps:
 
 1. Main-Data replication
 
     - Sender transmits hash subtries of the main data trie.
-    - Receiver compares subtree hashes, applies changed/missing nodes, and
-      requests next needed subtries.
-    - Small values are transferred inline; large values are deferred to phase 3.
+    - Receiver compares subtree hashes, stages changed/missing nodes, and
+      acknowledges matching subtrees.
+    - Small values are transferred inline; large values are deferred.
 
-2. Deleted-Items replication
+2. Big Value transfer
 
-    - Sender transmits hash subtries of the deletion trie.
-    - Receiver compares against local deletion trie state, applies
-      changed/missing nodes, and requests next needed subtries.
+    - Sender announces the deferred values and waits for an acknowledgment.
+    - Sender streams `[header][value]` records in chunks of at most 1 MiB;
+      headers and values can cross chunk boundaries.
+    - Receiver acknowledges each chunk and stages the values for merging.
+      Large transfers use a temporary database in the receiver's storage;
+      smaller transfers remain in memory. The sender waits for the final
+      acknowledgment before continuing.
+    - At merge, accepted values are copied into normal destination
+      allocations; temporary large-value storage is then released.
 
+3. Deleted-Items replication
 
-3. Big Value transfer
+    - If the sender has a deletion trie, it transmits its hash subtries.
+    - Receiver compares against local deletion trie state and stages changes.
 
-    - Sender streams deferred large-value payloads using chunked big-value messages.
-    - Receiver drives chunk progress with acknowledgments until all deferred payloads are anchored and complete.
-
-After phase 3, sender emits `COMPLETE`; receiver then performs final merge/apply and commit.
+Sender then emits `COMPLETE`; receiver merges deletion data before main data
+in the final transaction and replies with `COMPLETE` after a successful commit.
+The sender's completion callback occurs after the receiver's acknowledgment;
+applications should use a timeout
+to detect a lost acknowledgment or disconnected transport. Both peers must
+support this completion handshake.
+If a merge transaction is rejected, the receiver reports an error. If an aspect
+also rejects rollback, the transaction remains open and a subsequent receiver
+`begin()` retries rollback before starting a new session.
+Malformed or incomplete trie data, incomplete large-value transfers, and
+missing or size-mismatched large values are reported as receiver errors rather
+than silently applied. No staged updates are committed to the destination on
+an interrupted or failed session. The sender reports an invalid state if an
+acknowledgment arrives outside the phase that expects it.
 
 ### Replicating a byte prefix
 
@@ -125,8 +144,7 @@ Pass a `Slice` prefix to `sender.begin(&transport, &events, prefix)` to
 replicate only keys beginning with those bytes. Keys retain their full names;
 updates, deletion markers, and big values follow the same rules as whole-trie
 replication. Keys outside the prefix are unaffected. An empty prefix selects
-the whole trie. The sender copies the prefix for the session, including
-fraction restarts.
+the whole trie. The sender copies the prefix for the session.
 
 Trie-message paths are limited to 65,535 bytes and acknowledgment paths to
 32,767 bytes. If a path needed by the protocol exceeds its limit, replication
@@ -138,27 +156,26 @@ Protocol message inventory (independent of section narrative):
 
 - Sender -> receiver: `TRIE_DATA`, `BIG_VALUE_START`, `BIG_VALUE_DATA`,
   `COMPLETE`, `ERR`
-- Receiver -> sender: `SUBTRIE_ACK`, `BIG_VALUE_ACK`, `FRACTION_COMPLETE`,
-  `ERR`
+- Receiver -> sender: `SUBTRIE_ACK`, `BIG_VALUE_ACK`, `COMPLETE`, `ERR`
 
 ## Receiver apply and atomicity
 
 Receiver apply is staged and then committed atomically.
 
-- Incoming wire payloads are held in temporary in-memory buffers.
-- Main and deletion phases are accumulated as needed.
-- At completion, receiver merges and commits all pending received data in one
-  merge transaction.
+- Unmatched records are inserted into aspect-neutral staging databases in the
+  receiver's storage; the wire receive buffer is reused after each message.
+- Main and deletion records are staged separately.
+- At completion, the receiver merges deletion records first and main records
+  second, committing them in one destination transaction.
+
+The receiver compares wire-trie hashes and tracks deferred branches without
+assembling the received trie in memory.
+
+Temporary staging databases are removed on completion or interruption.
+Abandoned databases are removed when staging next opens in a later storage
+generation; an orphan may remain while another process keeps the storage open.
 
 This atomicity is a mechanism-level guarantee: Leaves ensures that a session reaches a consistent committed state in a deterministic way. The application still chooses the consistency policy and conflict-resolution strategy that determine how competing updates are interpreted and ordered.
-
-## Fraction mode for large sessions
-
-Receiver temporary memory is bounded by an internal threshold (`memory_budget`).
-
-- If buffered temporary receive data exceeds that threshold and progress was   made, receiver sends `FRACTION_COMPLETE`.
-- Receiver then commits the current fraction and asks sender to restart from   root for the next fraction.
-- This is a normal continuation path for large transfers, not an error.
 
 ## Tuning and configuration
 
@@ -179,12 +196,10 @@ transfer sizing, and session driving strategy.
 | Internal parameter | Default | Effect | Operational impact |
 |---|---|---|---|
 | `receive_buffer_size` | `64 KB` | Initial wire receive buffer size (grows as needed). | Larger initial size can reduce reallocations for larger frames; smaller size lowers baseline memory. |
-| `memory_budget` | `256 MB` | Max temporary receive-state memory before fraction commit. | Lower budget triggers `FRACTION_COMPLETE` more often (more partial commits/restarts, lower peak memory). Higher budget reduces fractioning but increases peak memory. |
 | `max_payload_size` | `64 MB` | Upper bound for accepted message payload size. | Lower values tighten safety bounds but may reject larger protocol frames. |
-| `max_big_value_size` | `256 MB` | Upper bound for a single streamed big value. | Lower values block very large values from replication; higher values allow larger values with higher memory-pressure risk. |
+| `max_big_value_size` | `256 MB` | Upper bound for a single streamed big value and the total aligned size of a batch. | Lower values can reject large values or batches; higher values permit larger temporary allocations. |
 
 Notes:
-- Fraction mode is a normal continuation path for large sessions, not an error.
 - Start receiver before sender and keep transport pumping to avoid idle stalls.
 - Choose retention according to worst-case peer offline duration.
 
@@ -195,7 +210,7 @@ Synchronization is incremental and deterministic per session:
 
 - Sender and receiver progress by explicit message transitions.
 - Ordering is controlled by FSM transitions and message typing.
-- Sessions may complete in one pass or in multiple committed fractions under memory pressure.
+- Destination updates become visible together when the session completes.
 - Applications decide scheduling, retries, and peer topology.
 
 ## Transport abstraction

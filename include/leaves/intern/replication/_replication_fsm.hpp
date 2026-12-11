@@ -9,16 +9,18 @@ Replication sender and receiver state machines plus session coordination.
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "../db/_cursor.hpp"
 #include "../util/_merger.hpp"
 #include "_big_value_receiver.hpp"
+#include "_big_value_sender.hpp"
 #include "_hash.hpp"
+#include "_received_trie.hpp"
 #include "_replication_protocol.hpp"
-#include "_replication_slot.hpp"
 #include "_transfer.hpp"
 
 namespace leaves {
@@ -195,17 +197,17 @@ inline const ReplicationMsgHeader* parse_replication_msg(const uint8_t* data,
 
 template <typename DB>
 struct ReplicationSenderFSM {
-  using Traits = typename DB::Traits;
   using Sender = TransferTrieSender<DB>;
   using Transfer = ReplicationTransferTrie<>;
 
   enum class State {
     IDLE,                          // Not started
     SENDING,                       // Sending trie data
-    AWAITING_RESPONSE,             // Waiting for SUBTRIE_ACK or COMPLETE
+    AWAITING_RESPONSE,             // Waiting for SUBTRIE_ACK
     AWAITING_BIG_VALUE_START_ACK,  // Waiting for BIG_VALUE_ACK after START
     SENDING_BIG_VALUES,            // Sending big value data
     AWAITING_BIG_VALUE_ACK,        // Waiting for BIG_VALUE_ACK
+    AWAITING_COMPLETE,             // Waiting for receiver's commit acknowledgment
     COMPLETE,                      // Replication finished
     ERR                            // Error occurred
   };
@@ -227,11 +229,7 @@ struct ReplicationSenderFSM {
   DbType _db_type;
   std::string _prefix;
 
-  // Big value streaming state
-  size_t _bv_current_idx;        // Current big value index being sent
-  size_t _bv_current_offset;     // Offset within current big value's data
-  bool _bv_header_sent;          // Whether header for current value was sent
-  size_t _bv_header_bytes_sent;  // Bytes of header already sent (for partial)
+  _BigValueSender<Sender> _big_value_sender;
 
   // Activity tracking for application-level timeouts
   std::chrono::steady_clock::time_point _last_activity;
@@ -248,10 +246,6 @@ struct ReplicationSenderFSM {
         _total_bytes(0),
         _error(ReplicationError::NONE),
         _db_type(DbType::DB_MAIN),
-        _bv_current_idx(0),
-        _bv_current_offset(0),
-        _bv_header_sent(false),
-        _bv_header_bytes_sent(0),
         _last_activity(std::chrono::steady_clock::now()) {}
 
   ~ReplicationSenderFSM() {
@@ -319,6 +313,7 @@ struct ReplicationSenderFSM {
       case State::AWAITING_RESPONSE:
       case State::AWAITING_BIG_VALUE_START_ACK:
       case State::AWAITING_BIG_VALUE_ACK:
+      case State::AWAITING_COMPLETE:
         _handle_response(msg_type, payload);
         break;
 
@@ -331,7 +326,6 @@ struct ReplicationSenderFSM {
 
       case State::IDLE:
         // Already completed, ignore any late messages
-        // This can happen if both sides send COMPLETE simultaneously
         break;
 
       default:
@@ -351,17 +345,30 @@ struct ReplicationSenderFSM {
   }
 
   void _handle_response(ReplicationMsgType msg_type, const Slice& payload) {
+    if ((_state == State::AWAITING_COMPLETE &&
+         msg_type != ReplicationMsgType::COMPLETE &&
+         msg_type != ReplicationMsgType::ERR) ||
+        (msg_type == ReplicationMsgType::COMPLETE &&
+         _state != State::AWAITING_COMPLETE) ||
+        (msg_type == ReplicationMsgType::SUBTRIE_ACK &&
+         _state != State::AWAITING_RESPONSE) ||
+        (msg_type == ReplicationMsgType::BIG_VALUE_ACK &&
+         _state != State::AWAITING_BIG_VALUE_START_ACK &&
+         _state != State::AWAITING_BIG_VALUE_ACK)) {
+      _transition_to_error(ReplicationError::INVALID_STATE,
+                           "Unexpected response for replication state");
+      return;
+    }
     switch (msg_type) {
       case ReplicationMsgType::COMPLETE:
         LEAVES_INTERNAL_LOG(
             LEAVES_LOG_DEBUG,
             "Sender received COMPLETE: session_id=%llu total_nodes=%zu\n",
             (unsigned long long)_session_id, _total_nodes);
-        _db->release_hash_trie(_txn);
+        _state = State::IDLE;
         if (_events) {
           _events->on_complete(_session_id, _total_nodes);
         }
-        _state = State::IDLE;
         break;
 
       case ReplicationMsgType::SUBTRIE_ACK:
@@ -372,27 +379,13 @@ struct ReplicationSenderFSM {
         _handle_big_value_ack();
         break;
 
-      case ReplicationMsgType::FRACTION_COMPLETE:
-        LEAVES_INTERNAL_LOG(LEAVES_LOG_DEBUG,
-                            "Sender received FRACTION_COMPLETE: "
-                            "session_id=%llu restarting round\n",
-                            (unsigned long long)_session_id);
-        // Receiver merged what it had and wants a fresh round.
-        // Re-acquire _hash trie so the sender reads an updated snapshot.
-        _db->release_hash_trie(_txn);
-        _txn = _db->acquire_hash_trie();
-        _sender._txn = _txn;
-        _sender.begin(_db_type, Slice(_prefix));
-        _state = State::SENDING;
-        _send_next_buffer();
-        break;
-
       case ReplicationMsgType::ERR:
         LEAVES_INTERNAL_LOG(
             LEAVES_LOG_ERROR,
             "[dbg] Sender received ERROR: session_id=%llu error=%d\n",
             (unsigned long long)_session_id,
             payload.size() > 0 ? (int)payload.data()[0] : -1);
+        _db->release_hash_trie(_txn);
         _state = State::ERR;
         _error = payload.size() > 0
                      ? static_cast<ReplicationError>(payload.data()[0])
@@ -491,67 +484,35 @@ struct ReplicationSenderFSM {
       return;                  // LCOV_EXCL_LINE
     }
 
-    // Calculate total aligned size
-    // Each big value in BigMemory is stored as:
-    //   _FreeKey header + value_data, aligned to MAX_PAGE_SIZE
-    constexpr size_t MAX_PAGE_SIZE =
-        Traits::PAGE_SIZES[Traits::PAGE_SIZES_COUNT - 1];
-    constexpr size_t FREE_KEY_SIZE = sizeof(_FreeKey);
-
-    uint64_t total_aligned_size = 0;
-    for (const auto& bv : big_values) {
-      // Each value needs: FreeKey header + value data, aligned to MAX_PAGE_SIZE
-      size_t chunk_size = FREE_KEY_SIZE + bv.value_size;
-      total_aligned_size += padding(chunk_size, MAX_PAGE_SIZE);
-    }
+    BigValueStartHeader hdr = _big_value_sender.begin(_sender);
 
     LEAVES_INTERNAL_LOG(LEAVES_LOG_DEBUG,
                         "Sender sending BIG_VALUE_START: session_id=%llu "
                         "count=%zu total_aligned_size=%llu\n",
                         (unsigned long long)_session_id, big_values.size(),
-                        (unsigned long long)total_aligned_size);
+                        (unsigned long long)hdr.total_aligned_size);
 
     // Send BIG_VALUE_START message
     _msg_builder.begin(ReplicationMsgType::BIG_VALUE_START, _session_id);
-    BigValueStartHeader hdr;
-    hdr.count = big_values.size();
-    hdr.total_aligned_size = total_aligned_size;
     _msg_builder.append_payload((const uint8_t*)&hdr, sizeof(hdr));
     _transport->send(_msg_builder.data(), _msg_builder.size());
 
-    // Reset streaming state for chunked sending
-    _bv_current_idx = 0;
-    _bv_current_offset = 0;
-    _bv_header_sent = false;
-    _bv_header_bytes_sent = 0;
     _state = State::AWAITING_BIG_VALUE_START_ACK;
   }
 
   // Handle BIG_VALUE_ACK - either continue sending or complete
   void _handle_big_value_ack() {
-    const auto& big_values = _sender.pending_big_values();
-
     LEAVES_INTERNAL_LOG(LEAVES_LOG_DEBUG,
-                        "Sender BIG_VALUE_ACK: session_id=%llu state=%u "
-                        "bv_current_idx=%zu total_bv=%zu\n",
-                        (unsigned long long)_session_id, (unsigned)_state,
-                        _bv_current_idx, big_values.size());
+                        "Sender BIG_VALUE_ACK: session_id=%llu state=%u\n",
+                        (unsigned long long)_session_id, (unsigned)_state);
 
-    if (_state == State::AWAITING_BIG_VALUE_START_ACK) {
-      // START was ACKed, begin sending data in chunks
+    if (_state == State::AWAITING_BIG_VALUE_ACK &&
+        _big_value_sender.complete(_sender)) {
+      _sender.clear_pending_big_values();
+      _send_complete();
+    } else {
       _state = State::SENDING_BIG_VALUES;
       _send_big_value_chunk();
-    } else if (_state == State::AWAITING_BIG_VALUE_ACK) {
-      // A chunk was ACKed
-      if (_bv_current_idx >= big_values.size()) {
-        // All chunks sent, complete
-        _sender.clear_pending_big_values();
-        _send_complete();
-      } else {
-        // Send next chunk
-        _state = State::SENDING_BIG_VALUES;
-        _send_big_value_chunk();
-      }
     }
   }
 
@@ -559,8 +520,7 @@ struct ReplicationSenderFSM {
   // Stream format: [header1][data1][header2][data2]...
   // Headers and values may span chunk boundaries
   void _send_big_value_chunk() {
-    const auto& big_values = _sender.pending_big_values();
-    if (_bv_current_idx >= big_values.size()) {  // LCOV_EXCL_LINE
+    if (_big_value_sender.complete(_sender)) {  // LCOV_EXCL_LINE
       // All values sent
       _sender.clear_pending_big_values();  // LCOV_EXCL_LINE
       _send_complete();                    // LCOV_EXCL_LINE
@@ -569,80 +529,16 @@ struct ReplicationSenderFSM {
 
     _msg_builder.begin(ReplicationMsgType::BIG_VALUE_DATA, _session_id);
 
-    size_t chunk_bytes = 0;
-
-#if defined(LEAVES_LOG)
-    size_t start_idx = _bv_current_idx;
-    size_t start_offset_bv = _bv_current_offset;
-#endif
-
-    while (_bv_current_idx < big_values.size() &&
-           chunk_bytes < BIG_VALUE_CHUNK_SIZE) {
-      const auto& bv = big_values[_bv_current_idx];
-
-      // First, send the header if not already sent
-      if (!_bv_header_sent) {
-        auto [data_ptr, size] = _sender.resolve_big_value(bv);
-
-        BigValueDataHeader hdr;
-        hdr.wire_chunk_offset = bv.wire_chunk_offset;
-        hdr.value_size = size;
-
-        // How much of the header can we send?
-        size_t header_remaining = sizeof(hdr) - _bv_header_bytes_sent;
-        size_t header_space = BIG_VALUE_CHUNK_SIZE - chunk_bytes;
-        size_t header_to_send = (std::min)(header_remaining, header_space);
-
-        _msg_builder.append_payload(
-            (const uint8_t*)&hdr + _bv_header_bytes_sent, header_to_send);
-        chunk_bytes += header_to_send;
-
-        if (header_to_send < header_remaining) {
-          // Header spans chunk boundary — finish this chunk and
-          // resume sending the rest of the header on the next call.
-          _bv_header_bytes_sent += header_to_send;
-          break;
-        }
-
-        _bv_header_sent = true;
-        _bv_header_bytes_sent = 0;
-        _bv_current_offset = 0;
-      }
-
-      // Now send value data
-      auto [data_ptr, size] = _sender.resolve_big_value(bv);
-      size_t data_remaining = size - _bv_current_offset;
-      size_t data_space = BIG_VALUE_CHUNK_SIZE - chunk_bytes;
-      size_t data_to_send = (std::min)(data_remaining, data_space);
-
-      if (data_to_send > 0) {
-        _msg_builder.append_payload(data_ptr + _bv_current_offset,
-                                    data_to_send);
-        chunk_bytes += data_to_send;
-        _bv_current_offset += data_to_send;
-        _total_bytes += data_to_send;
-      }
-
-      // Check if we finished this value
-      if (_bv_current_offset >= size) {
-        ++_bv_current_idx;
-        _bv_current_offset = 0;
-        _bv_header_sent = false;
-        _bv_header_bytes_sent = 0;
-      } else {
-        // Value spans to next chunk
-        break;
-      }
-    }
+    _total_bytes += _big_value_sender.append_chunk(
+        _sender, _msg_builder, BIG_VALUE_CHUNK_SIZE);
 
     _transport->send(_msg_builder.data(), _msg_builder.size());
 
     LEAVES_INTERNAL_LOG(LEAVES_LOG_DEBUG,
                         "Sender sent BIG_VALUE_DATA: session_id=%llu "
-                        "idx=%zu->%zu offset=%zu->%zu chunk_bytes=%zu\n",
-                        (unsigned long long)_session_id, start_idx,
-                        _bv_current_idx, start_offset_bv, _bv_current_offset,
-                        chunk_bytes);
+                        "chunk_bytes=%zu\n",
+                        (unsigned long long)_session_id,
+                        _msg_builder.size() - sizeof(ReplicationMsgHeader));
 
     if (_events) {
       _events->on_progress(_session_id, _total_bytes, _total_nodes);
@@ -663,14 +559,10 @@ struct ReplicationSenderFSM {
                         (unsigned long long)_session_id, (int)_db_type,
                         _total_nodes, _total_bytes);
 
+    _db->release_hash_trie(_txn);
+    _state = State::AWAITING_COMPLETE;
     _msg_builder.begin(ReplicationMsgType::COMPLETE, _session_id);
     _transport->send(_msg_builder.data(), _msg_builder.size());
-
-    _db->release_hash_trie(_txn);
-    if (_events) {
-      _events->on_complete(_session_id, _total_nodes);
-    }
-    _state = State::IDLE;
   }
 
   // Check if deletion trie needs to be sent; if so, start sending it.
@@ -719,11 +611,7 @@ struct ReplicationSenderFSM {
 // wire format
 template <typename DstDB>
 struct ReplicationMergePolicy : public StandardMergePolicy {
-  // Dummy struct for raw pointer resolution
-  struct Chunk {};
-
   using InternalCursor = _Cursor<typename DstDB::CursorTraits>;
-  using CursorTraits_ = typename DstDB::CursorTraits;
   using BigMemory = _BigMemory<InternalCursor>;
   using BigValue = typename BigMemory::BigValue;
   struct ChunkData {
@@ -732,14 +620,8 @@ struct ReplicationMergePolicy : public StandardMergePolicy {
   using Aspect = typename DstDB::Aspect;
   using CursorContext = typename Aspect::CursorContext;
 
-  // Big value mapping: wire_offset -> offset_t.
-  // In persistent mode the offset is a destination chunk offset.
-  // In tmp mode the offset is a byte offset relative to tmp_area start.
-  const std::unordered_map<uint64_t, offset_t>* big_value_offsets = nullptr;
-  bool big_value_tmp_mode = false;
-  const uint8_t* big_value_tmp_area = nullptr;
-  size_t big_value_tmp_area_size = 0;
-  DstDB* db = nullptr;
+  const _BigValueReceiver<DstDB>* big_value_receiver = nullptr;
+  typename DstDB::Traits::template Pointer<_BigValueChunk> _staged_value_owner;
 
   // Internal cursor pointing at main trie root — set during deletion phase
   // merge so that may_add_leaf can delete keys from main when merging new
@@ -750,25 +632,12 @@ struct ReplicationMergePolicy : public StandardMergePolicy {
   // BigMemory for freeing big values when deleting keys from main trie
   BigMemory* bigmemory = nullptr;
 
-  // Snapshot of the local deletion trie root taken before Phase 1.
-  // Each merger thread creates its own cursor on first use (thread-safe).
-  typename CursorTraits_::offset_e _deletion_root_snapshot{};
+  // Cursor over the local deletion snapshot, valid during a merge only.
+  InternalCursor* _deletion_cursor = nullptr;
 
   // Aspect-based merge policy (owned by _DB, accessed via pointer)
   Aspect* aspect = nullptr;
   [[no_unique_address]] CursorContext _merge_context;
-
-  // Set the big value mapping (called before merge)
-  void set_big_value_storage(
-      const std::unordered_map<uint64_t, offset_t>* offsets, DstDB* dst_db,
-      bool tmp_mode = false, const uint8_t* tmp_area = nullptr,
-      size_t tmp_area_size = 0) {
-    big_value_offsets = offsets;
-    big_value_tmp_mode = tmp_mode;
-    big_value_tmp_area = tmp_area;
-    big_value_tmp_area_size = tmp_area_size;
-    db = dst_db;
-  }
 
   // Main trie merge: check aspect before overwriting existing leaf
   bool may_overwrite(const std::string& key, const Slice& dst, const Slice& src,
@@ -809,25 +678,9 @@ struct ReplicationMergePolicy : public StandardMergePolicy {
       }
     } else {
       // Main trie merge — reject items the local client has already deleted
-      if (_deletion_root_snapshot) {
-        // Per-thread cursor navigates the immutable deletion trie snapshot.
-        // Reuses keep_stack() — valid because the merger visits each thread's
-        // portion in sorted key order.
-        thread_local DstDB* tl_db = nullptr;
-        thread_local typename CursorTraits_::offset_e tl_cached_root{};
-        thread_local typename CursorTraits_::offset_e tl_root_slot{};
-        thread_local std::unique_ptr<InternalCursor> tl_cursor;
-
-        if (!tl_cursor || tl_db != db ||
-            tl_cached_root != _deletion_root_snapshot) {
-          tl_root_slot = _deletion_root_snapshot;
-          tl_cached_root = _deletion_root_snapshot;
-          tl_db = db;
-          tl_cursor = std::make_unique<InternalCursor>(db, &tl_root_slot);
-        }
-
-        tl_cursor->find(Slice(key));
-        if (tl_cursor->is_valid()) return false;
+      if (_deletion_cursor) {
+        _deletion_cursor->find(Slice(key));
+        if (_deletion_cursor->is_valid()) return false;
       }
       if (!aspect->may_merge_add(Slice(key), src, is_big, _merge_context)) {
         return false;
@@ -836,57 +689,58 @@ struct ReplicationMergePolicy : public StandardMergePolicy {
     return true;
   }
 
-  // Migrate big value from source to destination
-  // Returns a MigratedValue with the pre-allocated destination offset
-  // Overrides StandardMergePolicy::migrate_big_value for wire format big values
+  template <typename LeafNode, typename SrcCursor>
+  MigratedValue source_value(LeafNode& leaf, SrcCursor& src_cursor) {
+    Slice value = leaf.value();
+    if (leaf.is_big()) {
+      auto* big = reinterpret_cast<_BigValue*>(leaf.vdata());
+      _staged_value_owner = big->data(src_cursor._db);
+      value = Slice(static_cast<char*>(_staged_value_owner), big->value_size);
+    } else {
+      _staged_value_owner = nullptr;
+    }
+    if (value.empty() || (value.data()[0] != 0 && value.data()[0] != 1))
+      throw std::runtime_error("Invalid staged replication value");
+    bool is_big = value.data()[0] == 1;
+    return {Slice(value.data() + 1, value.size() - 1), is_big};
+  }
+
+  // Copy a received wire-format big value into destination storage.
   template <typename LeafNode, typename SrcCursor, typename DstCursor>
   MigratedValue migrate_big_value(LeafNode& leaf, SrcCursor& src_cursor,
                                   DstCursor& dst_cursor) {
-    if (!big_value_offsets) {
-      return {Slice(), false};
+    if (!big_value_receiver) {
+      throw std::runtime_error("Big value storage is unavailable");
     }
 
-    const auto* bv = reinterpret_cast<const BigValueDataHeader*>(leaf.vdata());
+    auto value = source_value(leaf, src_cursor);
+    if (!value.is_big || value.data.size() < sizeof(BigValueDataHeader))
+      throw std::runtime_error("Invalid staged big value");
+    const auto* bv =
+        reinterpret_cast<const BigValueDataHeader*>(value.data.data());
     uint64_t wire_offset = bv->wire_chunk_offset;
     uint32_t value_size = bv->value_size;
 
-    auto it = big_value_offsets->find(wire_offset);
-    if (it == big_value_offsets->end()) {
-      return {Slice(), false};
+    const auto& offsets = big_value_receiver->offsets();
+    auto it = offsets.find(wire_offset);
+    if (it == offsets.end()) {
+      throw std::runtime_error("Received big value is missing");
     }
+    if (it->second.size != value_size)
+      throw std::runtime_error("Received big value size does not match leaf");
 
-    if (big_value_tmp_mode) {
-      if constexpr (requires(DstCursor& c) {
-                      c.get_bigmemory();
-                      c._db;
-                    }) {
-        if (!big_value_tmp_area) {
-          return {Slice(), false};
-        }
-
-        uint64_t tmp_data_offset = (uint64_t)it->second;
-        if (tmp_data_offset > big_value_tmp_area_size ||
-            value_size > big_value_tmp_area_size - tmp_data_offset) {
-          return {Slice(), false};
-        }
-
-        const char* src_data =
-            reinterpret_cast<const char*>(big_value_tmp_area) + tmp_data_offset;
-        BigValue* dst_bvalue = &_big_value_storage;
-        dst_cursor.get_bigmemory().alloc(value_size, dst_bvalue);
-
-        offset_t dst_offset(dst_bvalue->chunk_offset);
-        auto dst_data =
-            dst_cursor._db->template resolve<ChunkData>(&dst_offset, WRITE);
-        dst_cursor._db->copy((char*)dst_data, src_data, value_size);
-      } else {
-        return {Slice(), false};
-      }
+    if constexpr (requires(DstCursor& c) {
+                    c.get_bigmemory();
+                    c._db;
+                  }) {
+      const char* src_data = big_value_receiver->data(it->second);
+      dst_cursor.get_bigmemory().alloc(value_size, &_big_value_storage);
+      offset_t dst_offset(_big_value_storage.chunk_offset);
+      auto dst_data =
+          dst_cursor._db->template resolve<ChunkData>(&dst_offset, WRITE);
+      dst_cursor._db->copy((char*)dst_data, src_data, value_size);
     } else {
-      // Fill the inline _BigValue with pre-allocated destination offset.
-      // The data was already copied during _handle_big_value_data.
-      _big_value_storage.chunk_offset = (uint64_t)it->second;
-      _big_value_storage.value_size = value_size;
+      throw std::runtime_error("Destination cannot store big values");
     }
 
     return {Slice((uint8_t*)&_big_value_storage, sizeof(_BigValue)), true};
@@ -897,28 +751,12 @@ template <typename DB, typename MergePolicy = ReplicationMergePolicy<DB>>
 struct ReplicationReceiverFSM {
   using Traits = typename DB::Traits;
   using Transfer = ReplicationTransferTrie<Traits::MAX_KEY_SIZE>;
-  using WireTempTraits = typename Transfer::DBTraits;
-  using WireTempDB = typename Transfer::DB;
-  using TrieNode = typename Traits::TrieNode;
-  using LeafNode = typename Traits::LeafNode;
-  using offset_e = typename Traits::offset_e;
-  using offset_t = leaves::offset_t;
-  using WireCursor = _Cursor<WireTempTraits>;
-  using TempOffset =
-      typename WireTempTraits::offset_e;  // Native offset type for temp DB
-  using TempTrieNode = typename WireTempTraits::TrieNode;
-  using TempLeafNode = typename WireTempTraits::LeafNode;
   using LocalCursor = typename DB::Cursor;
-  // Hash trie node types (_hash stored outside data trie)
-  using HashTraits_ = HashTrieTraits<Traits>;
-  using HashTrieNode_ = typename HashTraits_::TrieNode;
-  using HashLeafNode_ = typename HashTraits_::LeafNode;
   using BigValueRx = _BigValueReceiver<DB>;
 
   enum class State {
     IDLE,                  // Not started
     RECEIVING,             // Receiving and processing trie data
-    AWAITING_BIG_VALUES,   // Received BIG_VALUE_START, awaiting data
     RECEIVING_BIG_VALUES,  // Receiving big value data
     COMPLETE,              // Replication finished
     ERR                    // Error occurred
@@ -937,79 +775,30 @@ struct ReplicationReceiverFSM {
   size_t _total_bytes;
   ReplicationError _error;
   DbType _current_db_type;  // Tracks which trie we're currently receiving
-  std::vector<std::pair<std::string, bool>>
-      _prune_paths;  // Paths where hashes match (tell sender to prune)
-                     // pair: (path, is_leaf) — leaf flag prevents the
-                     // sender from discarding pending trie continuations
-                     // stored at an identical path.
-  std::string _path_buffer;  // Reusable buffer for path construction
-  bool _first_trie;
-  size_t _pending_children;  // Count of 0 offsets not yet connected (receiver
-                             // completion tracking)
-  size_t _new_leaves;        // Count of new/changed leaf nodes in current
-                             // round (must be > 0 before FRACTION_COMPLETE).
-  size_t _memory_budget;     // Max temp DB bytes before forcing a fraction
-                             // merge. SIZE_MAX = unlimited (single round).
   size_t _max_payload_size;  // Max single-message payload size (reject larger)
   // Activity tracking for application-level timeouts
   std::chrono::steady_clock::time_point _last_activity;
 
-  // Receive buffer management (Temp DB)
-  // Each received message buffer becomes part of the temp DB and cannot be
-  // reused. Design constraints:
-  // 1. _temp_buffers owns all received message memory (the "temp DB")
-  // 2. This memory is freed only after replication completes or errors
-  // 3. Subtries within temp DB use relative offsets (wire format)
-  // 4. When connecting subtries to persistent storage, offsets must be
-  // translated
-  //    since absolute offsets from temp DB don't work in persistent storage
-  std::vector<std::vector<uint8_t>>
-      _temp_buffers;              // Owned buffers (temp DB memory)
-  ReceiveBuffer _receive_buffer;  // Current receive buffer being filled
+  _HashLookup<DB> _hash_lookup;
+  BigValueRx _big_value;
+  _ReceivedReplicationTrie<DB> _main_trie;
+  _ReceivedReplicationTrie<DB> _deletion_trie;
+  std::vector<uint8_t> _incoming_buffer;
+  ReceiveBuffer _receive_buffer;
   size_t _initial_buffer_size;
   static constexpr size_t DEFAULT_RECEIVE_BUFFER_SIZE =
       64 * 1024;  // 64KB, grows as needed
 
-  // Temp DB root tracking
-  alignas(8)
-      TempOffset _temp_root;  // Root offset of temp DB (first received subtrie)
-  WireTempDB _wire_db;        // Stateless adapter for resolving wire offsets
-  WireCursor
-      _wire_cursor;  // Reusable cursor for navigating temp DB (used by merger)
-  WireCursor _parent_cursor;  // Dedicated cursor for _find_temp_parent_offset
-                              // (isolated from merger)
-
   // Overwrite handler for merge conflicts
   MergePolicy _merge_policy;
 
-  // Hash trie lookup (owns cursor + root pointer)
-  _HashLookup<DB> _hash_lookup;
-
-  // Big value receiver — manages big value streaming and storage
-  BigValueRx _big_value;
-
-  // Pending merge state (single-transaction mode)
-  // When the DB supports a deletion trie, the main trie data is held
-  // in memory (not merged) until COMPLETE arrives.  Then both
-  // tries are merged in one short atomic transaction.
-  char* _pending_main_root;  // Pending main trie wire root (held for atomic
-                             // merge)
-  uint8_t _pending_main_root_type;  // Type of pending main root (TRIE or LEAF)
-  std::vector<std::vector<uint8_t>>
-      _pending_main_buffers;  // Keeps pending main wire data alive
-
-  // Replication slot — crash-safe tracking of pre-merge multi-areas
-  _ReplicationSlot<DB> _replication_slot;
-
   static constexpr size_t DEFAULT_MAX_PAYLOAD_SIZE = 64 * 1024 * 1024;  // 64MB
-  static constexpr size_t DEFAULT_MEMORY_BUDGET = 256 * 1024 * 1024;    // 256MB
   static constexpr size_t DEFAULT_MAX_BIG_VALUE_SIZE =
       256 * 1024 * 1024;  // 256MB
 
   ReplicationReceiverFSM(
       DB* db, MergePolicy handler = MergePolicy(),
       size_t receive_buffer_size = DEFAULT_RECEIVE_BUFFER_SIZE,
-      size_t memory_budget = DEFAULT_MEMORY_BUDGET,
       size_t max_payload_size = DEFAULT_MAX_PAYLOAD_SIZE,
       size_t max_big_value_size = DEFAULT_MAX_BIG_VALUE_SIZE)
       : _db(db),
@@ -1023,25 +812,21 @@ struct ReplicationReceiverFSM {
         _total_bytes(0),
         _error(ReplicationError::NONE),
         _current_db_type(DbType::DB_MAIN),
-        _first_trie(true),
-        _memory_budget(memory_budget),
         _max_payload_size(max_payload_size),
-        _initial_buffer_size(receive_buffer_size),
-        _temp_root(0),
-        _wire_cursor(&_wire_db, &_temp_root),
-        _parent_cursor(&_wire_db, &_temp_root),
-        _merge_policy(std::move(handler)),
+        _last_activity(std::chrono::steady_clock::now()),
         _hash_lookup(db, &db->_header->hash_control.hash_root),
-        _big_value(max_big_value_size),
-        _pending_main_root(nullptr),
-        _pending_main_root_type(0),
-        _replication_slot(db),
-        _last_activity(std::chrono::steady_clock::now()) {
+        _big_value(db, max_big_value_size),
+        _main_trie(db, _hash_lookup, max_big_value_size),
+        _deletion_trie(db, _hash_lookup, max_big_value_size),
+        _incoming_buffer(receive_buffer_size),
+        _initial_buffer_size(receive_buffer_size),
+        _merge_policy(std::move(handler)) {
     // Allocate first receive buffer
     _alloc_receive_buffer();
 
     // Wire up the aspect from the DB for merge decisions
     _merge_policy.aspect = &_db->aspect();
+    _merge_policy.big_value_receiver = &_big_value;
     _db->aspect().init_cursor_context(_merge_policy._merge_context);
   }
 
@@ -1049,83 +834,66 @@ struct ReplicationReceiverFSM {
     if (_txn) {
       _db->release_hash_trie(_txn);
     }
-    _replication_slot.release();
   }
 
-  // Non-copyable, non-movable (owns replication slot)
+  // Non-copyable, non-movable (owns receive state)
   ReplicationReceiverFSM(const ReplicationReceiverFSM&) = delete;
   ReplicationReceiverFSM& operator=(const ReplicationReceiverFSM&) = delete;
   ReplicationReceiverFSM(ReplicationReceiverFSM&&) = delete;
   ReplicationReceiverFSM& operator=(ReplicationReceiverFSM&&) = delete;
 
-  // Allocate a new receive buffer (previous one becomes part of temp DB)
+  // Received nodes are copied into phase storage, so this buffer is reusable.
   void _alloc_receive_buffer() {
-    _temp_buffers.emplace_back(_initial_buffer_size);
-    auto& buf = _temp_buffers.back();
-    _receive_buffer.init(buf.data(), buf.size());
+    if (_incoming_buffer.empty()) _incoming_buffer.resize(_initial_buffer_size);
+    _receive_buffer.init(_incoming_buffer.data(), _incoming_buffer.size());
   }
 
-  // Called after message is complete - buffer is now part of temp DB
-  // Allocate new buffer for next message
-  void _finalize_receive_buffer() {
-    // Current buffer stays in _temp_buffers (it's the temp DB memory)
-    // Allocate fresh buffer for next message
-    _alloc_receive_buffer();
-  }
-
-  // Free all temp buffers after replication is complete
-  void _free_temp_buffers() {
-    _temp_buffers.clear();
-    _temp_buffers.shrink_to_fit();
-    // Re-allocate a single buffer for potential future use
-    _alloc_receive_buffer();
-  }
-
-  // Total bytes held in temp DB buffers
-  size_t _temp_buffer_memory() const {
-    size_t total = 0;
-    for (const auto& buf : _temp_buffers) total += buf.size();
-    return total;
+  _ReceivedReplicationTrie<DB>& _phase() {
+    return _current_db_type == DbType::DB_DELETION ? _deletion_trie
+                                                   : _main_trie;
   }
 
   // Start receiving - called when ready to accept data
   void begin(ReplicationTransport* transport, ReplicationEvents* events) {
     _transport = transport;
     _events = events;
+    _session_id = 0;
+
+    // A previous failed merge may still own its transaction if an aspect
+    // vetoed rollback. Retry cleanup before starting another session.
+    if (_cursor->is_transaction_active()) {
+      bool rolled_back;
+      try {
+        rolled_back = _cursor->rollback(TransactionOrigin::merge);
+      } catch (const std::exception& e) {
+        _transition_to_error(ReplicationError::INTERNAL_ERROR, e.what());
+        return;
+      }
+      if (!rolled_back) {
+        _transition_to_error(ReplicationError::INTERNAL_ERROR,
+                             "Replication merge rollback rejected");
+        return;
+      }
+    }
 
     // Acquire the _hash trie — updates it synchronously if stale, then pins
     // the matching txn for the duration of this replication session.
     _txn = _db->acquire_hash_trie();
     _state = State::RECEIVING;
-    _session_id = 0;  // Will be set from first message
     _total_nodes = 0;
     _total_bytes = 0;
     _error = ReplicationError::NONE;
-    _prune_paths.clear();
-    _pending_children = 0;
-    _new_leaves = 0;
-    _first_trie = true;
     _current_db_type = DbType::DB_MAIN;
     _last_activity = std::chrono::steady_clock::now();
 
-    // Reset temp buffers from any previous session
-    _temp_buffers.clear();
+    _clear_trie_state();
     _alloc_receive_buffer();
-    _temp_root = 0;
 
     // Reset _hash lookup for fresh session (root may have changed)
     _hash_lookup.set_root(&_db->_header->hash_control.hash_root);
 
-    // Reset big value state
-    _big_value.reset();
-
-    // Reset pending main state
-    _pending_main_root = nullptr;
-    _pending_main_root_type = 0;
-    _pending_main_buffers.clear();
-
-    // Claim a replication slot for crash-safe area tracking
-    _replication_slot.claim();
+    // Reset temporary large-value storage for the new session.
+    _big_value.begin_session();
 
     LEAVES_INTERNAL_LOG(LEAVES_LOG_DEBUG,
                         "Receiver begin: awaiting first message\n");
@@ -1170,11 +938,10 @@ struct ReplicationReceiverFSM {
       // Check if message fits in current buffer
       if (_receive_buffer._expected > _receive_buffer._capacity) {
         // Need to grow the current buffer
-        auto& buf = _temp_buffers.back();
-        buf.resize(_receive_buffer._expected);
+        _incoming_buffer.resize(_receive_buffer._expected);
         // Data is already at the beginning, just update the buffer pointer
-        _receive_buffer._data = buf.data();
-        _receive_buffer._capacity = buf.size();
+        _receive_buffer._data = _incoming_buffer.data();
+        _receive_buffer._capacity = _incoming_buffer.size();
       }
     }
 
@@ -1182,11 +949,9 @@ struct ReplicationReceiverFSM {
       return false;  // Need more data
     }
 
-    // Complete message received - process it
     _process_received_message();
 
-    // Buffer is now part of temp DB - allocate new one for next message
-    _finalize_receive_buffer();
+    _alloc_receive_buffer();
     return true;
   }
 
@@ -1224,14 +989,12 @@ struct ReplicationReceiverFSM {
 
     switch (_state) {
       case State::RECEIVING:
-      case State::AWAITING_BIG_VALUES:
       case State::RECEIVING_BIG_VALUES:
         _handle_incoming(msg_type, payload);
         break;
 
       case State::IDLE:
         // Already completed, ignore any late messages
-        // This can happen if both sides send COMPLETE simultaneously
         break;
 
       default:
@@ -1253,18 +1016,45 @@ struct ReplicationReceiverFSM {
   void _handle_incoming(ReplicationMsgType msg_type, const Slice& payload) {
     switch (msg_type) {
       case ReplicationMsgType::TRIE_DATA:
+        if (_state != State::RECEIVING) {
+          _transition_to_error(ReplicationError::INVALID_STATE,
+                               "Trie data received during big value transfer");
+          break;
+        }
         _handle_trie_data(payload);
         break;
 
       case ReplicationMsgType::BIG_VALUE_START:
+        if (_state != State::RECEIVING) {
+          _transition_to_error(ReplicationError::INVALID_STATE,
+                               "Big value transfer already in progress");
+          break;
+        }
         _handle_big_value_start(payload);
         break;
 
       case ReplicationMsgType::BIG_VALUE_DATA:
+        if (_state != State::RECEIVING_BIG_VALUES) {
+          _transition_to_error(ReplicationError::INVALID_STATE,
+                               "Big value data received without a start");
+          break;
+        }
         _handle_big_value_data(payload);
         break;
 
       case ReplicationMsgType::COMPLETE:
+        if (_main_trie.pending_children || _deletion_trie.pending_children) {
+          _transition_to_error(ReplicationError::INVALID_MESSAGE,
+                               "Replication completed before trie data arrived");
+          break;
+        }
+        if (_main_trie.awaiting_big_values ||
+            _deletion_trie.awaiting_big_values ||
+            _state == State::RECEIVING_BIG_VALUES) {
+          _transition_to_error(ReplicationError::INVALID_MESSAGE,
+                               "Replication completed before big values arrived");
+          break;
+        }
         LEAVES_INTERNAL_LOG(
             LEAVES_LOG_DEBUG,
             "Receiver COMPLETE: session_id=%llu merging all phases\n",
@@ -1272,14 +1062,15 @@ struct ReplicationReceiverFSM {
         // Sender indicates sync is complete — merge all pending main and
         // current temp data in one short atomic transaction.
         if (!_merge_all_phases()) break;  // error already reported
-        _clear_merge_state();
-        _replication_slot.release();
-        _free_temp_buffers();
+        _clear_trie_state();
+        _big_value.finish_session();
         _db->release_hash_trie(_txn);
+        _state = State::IDLE;
+        _msg_builder.begin(ReplicationMsgType::COMPLETE, _session_id);
+        _transport->send(_msg_builder.data(), _msg_builder.size());
         if (_events) {
           _events->on_complete(_session_id, _total_nodes);
         }
-        _state = State::IDLE;
         break;
 
       case ReplicationMsgType::ERR:
@@ -1288,6 +1079,8 @@ struct ReplicationReceiverFSM {
                             (unsigned long long)_session_id,
                             payload.size() > 0 ? (int)payload.data()[0] : -1);
         _db->release_hash_trie(_txn);
+        _big_value.abort();
+        _clear_trie_state();
         _state = State::ERR;
         _error = payload.size() > 0
                      ? static_cast<ReplicationError>(payload.data()[0])
@@ -1304,7 +1097,7 @@ struct ReplicationReceiverFSM {
     }
   }
 
-  void _handle_trie_data(const Slice& payload) {
+   void _handle_trie_data(const Slice& payload) {
     Slice subtrie_path;
     const TransferTrieHeader* hdr =
         Transfer::parse_header(payload, &subtrie_path);
@@ -1318,6 +1111,11 @@ struct ReplicationReceiverFSM {
     // Detect transition from main trie to deletion trie
     auto msg_db_type = static_cast<DbType>(hdr->db_type);
     if (msg_db_type != _current_db_type) {
+      if (_phase().pending_children || _phase().awaiting_big_values) {
+        _transition_to_error(ReplicationError::INVALID_MESSAGE,
+                             "Replication changed phase before data arrived");
+        return;
+      }
       _transition_db_type(msg_db_type);
     }
 
@@ -1330,7 +1128,7 @@ struct ReplicationReceiverFSM {
         "path='%.*s' pending_children=%zu new_leaves=%zu\n",
         (unsigned long long)_session_id, (int)_current_db_type,
         (unsigned)hdr->node_count, (int)subtrie_path.size(),
-        subtrie_path.data(), _pending_children, _new_leaves);
+        subtrie_path.data(), _phase().pending_children, _phase().new_leaves);
 
     if (_events) {
       _events->on_progress(_session_id, _total_bytes, _total_nodes);
@@ -1341,28 +1139,27 @@ struct ReplicationReceiverFSM {
   }
 
   void _handle_big_value_start(const Slice& payload) {
-    auto err = _big_value.handle_start(_db, payload, _replication_slot);
+    auto err = _big_value.begin(payload);
     if (err) {
-      _transition_to_error(err.code, err.message);
+      _transition_to_error(err.code, err.message.c_str());
       return;
     }
     LEAVES_INTERNAL_LOG(LEAVES_LOG_DEBUG,
                         "Receiver BIG_VALUE_START: session_id=%llu\n",
                         (unsigned long long)_session_id);
-    _state = State::AWAITING_BIG_VALUES;
+    _state = State::RECEIVING_BIG_VALUES;
     _send_big_value_ack();
   }
 
   void _handle_big_value_data(const Slice& payload) {
     size_t bytes_delta = 0;
     bool all_received = false;
-    auto err = _big_value.handle_data(payload, bytes_delta, all_received);
+    auto err = _big_value.append(payload, bytes_delta, all_received);
     if (err) {
-      _transition_to_error(err.code, err.message);
+      _transition_to_error(err.code, err.message.c_str());
       return;
     }
     _total_bytes += bytes_delta;
-    _state = State::RECEIVING_BIG_VALUES;
 
     LEAVES_INTERNAL_LOG(LEAVES_LOG_DEBUG,
                         "Receiver BIG_VALUE_DATA: session_id=%llu "
@@ -1375,9 +1172,7 @@ struct ReplicationReceiverFSM {
     }
 
     if (all_received) {
-      if (_current_db_type == DbType::DB_MAIN) {
-        _hold_pending_main();
-      }
+      _phase().awaiting_big_values = false;
       _state = State::RECEIVING;
     }
     _send_big_value_ack();
@@ -1391,412 +1186,49 @@ struct ReplicationReceiverFSM {
     _transport->send(_msg_builder.data(), _msg_builder.size());
   }
 
-  // Restore the scoped root's ancestors for the wire cursor and merger.
-  void _anchor_root(const Slice& path) {
-    using Anchor = typename Transfer::Base;
-    using AnchorTrie = typename Anchor::TrieNode;
-    const size_t count = (path.size() + 254) / 255;
-    _temp_buffers.emplace_back();
-    auto& buffer = _temp_buffers.back();
-    buffer.reserve(count * AnchorTrie::size(255, 1));
-    Anchor anchor(buffer, 0);
-    TempOffset* link = nullptr;
-
-    for (size_t pos = 0; pos < path.size();) {
-      size_t length = (std::min)(size_t(255), path.size() - pos);
-      size_t next = pos + length;
-      int branch;
-      if (next < path.size()) {
-        branch = static_cast<uint8_t>(path.data()[next]);
-      } else if (_temp_root.type() == TRIE) {
-        auto* root = _temp_root.template resolve<TempTrieNode>();
-        if (!root->prefix_len()) {
-          _transition_to_error(ReplicationError::INVALID_MESSAGE,
-                               "Scoped trie root has an empty prefix");
-          return;
-        }
-        branch = root->prefix()[0];
-      } else {
-        auto* root = _temp_root.template resolve<TempLeafNode>();
-        branch = root->key_size ? root->data[0] : AnchorTrie::NONE;
-      }
-
-      auto* trie = reinterpret_cast<AnchorTrie*>(
-          anchor._alloc_node(AnchorTrie::size(length, 1)));
-      assert(trie);
-      trie->create(Slice(path.data() + pos, length), branch);
-      if (link) {
-        link->set_relative(trie);
-        link->type(TRIE);
-      }
-      link = trie->branch_offsets();
-      if (next == path.size()) {
-        link->set_relative(_temp_root.template resolve<char>());
-        link->type(_temp_root.type());
-      }
-      pos = next;
-    }
-
-    _temp_root.set_relative(buffer.data());
-    _temp_root.type(TRIE);
-  }
-
   void _process_received_nodes(const Slice& payload,
                                const TransferTrieHeader& hdr,
                                const Slice& path) {
     if (hdr.node_count == 0) {
-      // Empty transfer
+      if (hdr.root || !_phase().first_trie || _phase().pending_children) {
+        _transition_to_error(ReplicationError::INVALID_MESSAGE,
+                             "Unexpected empty trie fragment");
+        return;
+      }
       _send_prune_ack();
       return;
     }
-
-    // Get pointer to root node in wire buffer (no copy)
-    // Note: cast to non-const since we may need to modify offsets in temp DB
-    const TransferTrieHeader* transfer_hdr = Transfer::parse_header(payload);
-    if (!transfer_hdr ||
-        hdr.node_count == 0) {  // LCOV_EXCL_LINE — already validated
-      _send_prune_ack();        // LCOV_EXCL_LINE
-      return;                   // LCOV_EXCL_LINE
-    }
-
-    // Beginning of a new round — refresh cursor to latest committed
-    // state so _hash comparisons see previously merged data.
-    bool first_trie = _first_trie;
-    _first_trie = false;
-    if (first_trie) {
-      _cursor->update();
-      _ensure_cursor_root();
-    }
-
-    // Compare wire nodes with local nodes *before* connecting to
-    // the temp trie.  If the subtrie root's _hash already matches
-    // local, _compare_wire_with_local zeroes it and there is
-    // nothing to connect (avoids feeding skeleton/identical data
-    // to the merger).
-    _path_buffer.assign(path.data(), path.size());
-
-    // For the root subtrie, count it as pending so the decrement at
-    // _compare_wire_with_local entry balances. Subsequent subtries were
-    // already counted as pending children of their parent trie.
-    if (first_trie) {
-      ++_pending_children;
-    }
-
-    const char* payload_start = payload.data();
-    const char* payload_end = payload_start + payload.size();
-    if (!_compare_wire_with_local((TempOffset*)&transfer_hdr->root,
-                                  payload_start, payload_end, _path_buffer)) {
+    if (!hdr.root) {
       _transition_to_error(ReplicationError::INVALID_MESSAGE,
-                           "Wire node offset out of bounds");
+                           "Trie fragment has no root");
       return;
     }
 
-    // Now connect to temp DB — but only if the root wasn't pruned.
-    if (transfer_hdr->root) {
-      if (first_trie) {
-        // First subtrie - this becomes the temp DB root
-        char* wire_root = transfer_hdr->root.resolve<char>();
-        _temp_root.set_relative(wire_root);
-        _temp_root.type(transfer_hdr->root.type());
-        if (!path.empty()) {
-          _anchor_root(path);
-          if (_state == State::ERR) return;
-        }
-      } else {
-        // Subsequent subtrie - connect to parent in temp DB.
-        // subtrie_path is the parent path; append child's compressed/key
-        // for cursor navigation, then restore.
-        size_t parent_len = _path_buffer.size();
-        if (transfer_hdr->root.type() == TRIE) {
-          auto* trie = transfer_hdr->root.template resolve<TempTrieNode>();
-          _path_buffer.append((char*)trie->prefix(), trie->prefix_len());
-        } else {
-          auto* leaf = transfer_hdr->root.template resolve<TempLeafNode>();
-          auto key = leaf->key();
-          _path_buffer.append(key.data(), key.size());
-        }
-        _connect_subtrie_to_parent(Slice(_path_buffer),
-                                   (TempOffset*)&transfer_hdr->root);
-        _path_buffer.resize(parent_len);
-        if (_state == State::ERR)
-          return;  // temp buffers freed; path is dangling
+    auto& phase = _phase();
+    if (phase.first_trie) {
+      _cursor->update();
+      _ensure_cursor_root(_current_db_type);
+    }
+
+    try {
+      if (auto error = phase.add(payload, hdr, path)) {
+        _transition_to_error(error.code, error.message);
+        return;
       }
-    }
-
-    // Check if all pending children are now connected
-    if (_pending_children == 0) {
-      // All children for this trie phase are resolved.
-      // Don't send COMPLETE — let the sender decide completion
-      // (the sender may still need to send a deletion trie phase).
-      if (_big_value.trie_count() == 0 && _temp_root) {
-        // Hold main trie data pending merge: keep in memory without merging.
-        // _merge_all_phases() at COMPLETE will merge everything
-        // (main + deletion) in one short atomic transaction.
-        // Deletion trie data stays in _temp_root — _merge_all_phases()
-        // picks it up as the "current" phase.
-        if (_current_db_type == DbType::DB_MAIN) {
-          _hold_pending_main();
-        } else if (_new_leaves == 0) {
-          _temp_root = 0;
-        }
-      }
-      // Big values expected - just ACK and wait for BIG_VALUE_START
-      _send_prune_ack();
+    } catch (const std::exception& e) {
+      _transition_to_error(ReplicationError::INTERNAL_ERROR, e.what());
       return;
     }
 
-    // If temp DB exceeds memory budget, merge what we have and ask the
-    // sender to restart from root.  The next round's _hash comparisons
-    // will prune already-replicated subtrees automatically.
-    // Guard: at least one new leaf must have been received, otherwise
-    // a fraction merge would make no progress and loop forever.
-    if (_temp_buffer_memory() > _memory_budget && _new_leaves > 0) {
-      _send_fraction_complete();
-      return;
-    }
-
-    // Normal path: send ACK with prune paths
     _send_prune_ack();
   }
 
-  // Connect a received subtrie to its parent in the temp DB
-  // path: the full path to this subtrie's position in the global trie.
-  //   For a trie child, path already includes the child's compressed bytes
-  //   (e.g., "shared_8").  For a NONE-branch leaf, path is the parent trie's
-  //   path (e.g., "shared_8") — cursor.find() follows the NONE branch.
-  // subtrie_root: pointer to the received subtrie's root node
-  void _connect_subtrie_to_parent(const Slice& path, TempOffset* subtrie_root) {
-    if (path.empty() || !_temp_root) return;  // _temp_root == 0 means not set
-
-    TempOffset* parent_offset = _find_temp_parent_offset(path);
-
-    if (!parent_offset) {
-      _transition_to_error(ReplicationError::INVALID_MESSAGE,
-                           "Parent not found in temp DB for subtrie");
-      return;
-    }
-
-    parent_offset->set_relative(subtrie_root->template resolve<char>());
-    parent_offset->type(subtrie_root->type());
-  }
-
-  // Navigate temp DB to find the parent's child offset slot for a path
-  // path: full path (e.g., "abc"), we find parent at "ab" and return offset for
-  // 'c' Returns pointer to the TempOffset slot, or nullptr if not found Uses
-  // _Cursor with WireTempDB for navigation (handles compressed paths)
-  TempOffset* _find_temp_parent_offset(const Slice& path) {
-    if (path.empty() || !_temp_root) return nullptr;
-    if (_temp_root.type() != TRIE) return nullptr;
-
-    // Use the dedicated _parent_cursor (never shared with the merger) so that
-    // resetting its stack does not disturb _wire_cursor state.  The temp DB
-    // is mutated between calls (_connect_subtrie_to_parent writes into offset
-    // slots), so any cached node pointers are stale — force fresh navigation
-    // by resetting the stack before each call.
-    _parent_cursor.stack.size = 0;
-    _parent_cursor.current_key.clear();
-    _parent_cursor.find(path);
-
-    if (_parent_cursor.stack.size == 0) return nullptr;
-    return _parent_cursor.stack.back().offset;
-  }
-
-  // Handle a wire leaf node: bounds-check, _hash compare, prune/mismatch.
-  // Only adds to _prune_paths for big-value leaves — small leaves are fully
-  // contained in wire data so there is nothing for the sender to skip.
-  // Called after _compare_wire_with_local has validated wire_node pointer and
-  // resolved-pointer bounds.
-  bool _compare_leaf_wire_with_local(TempOffset* wire_node,
-                                     const char* buffer_end,
-                                     std::string& path) {
-    auto* leaf = wire_node->template resolve<TempLeafNode>();
-    // Bounds-check the fixed leaf header first
-    if ((char*)(leaf + 1) > buffer_end) {
-      *wire_node = 0;
-      return true;
-    }
-    // Bounds-check the full leaf node including key and value data
-    if ((char*)leaf + leaf->size() > buffer_end) {
-      *wire_node = 0;
-      return true;
-    }
-
-    size_t path_len = path.size();
-    const uint8_t* wire_hash = leaf->_hash;
-    {
-      auto key = leaf->key();
-      path.append(key.data(), key.size());
-    }
-
-    // Compare _hash from _hash trie at this path
-    const uint8_t* local_hash = _hash_lookup.find(path, LEAF);
-    if (local_hash && std::memcmp(wire_hash, local_hash, HASH_SIZE) == 0) {
-      // Hashes match — zero wire node to avoid merging.
-      // Only ACK big-value leaves so the sender prunes the pending big
-      // value data.  Small leaves are fully contained in the wire message
-      // so pruning them has no effect on the sender.
-      bool is_big = leaf->is_big();
-      *wire_node = 0;
-      if (is_big) {
-        _prune_paths.emplace_back(path, true);
-      }
-      path.resize(path_len);
-      return true;
-    }
-
-    // Hashes differ or local doesn't exist — leaf will be merged
-    path.resize(path_len);
-    ++_new_leaves;
-
-    LEAVES_INTERNAL_LOG(LEAVES_LOG_DEBUG, "New leaf: %s (size=%u)\n",
-                        path.c_str(), leaf->vsize());
-
-    if (leaf->is_big()) {
-      // Bounds-check the BigValueDataHeader within the leaf's value data
-      if (leaf->vsize() < sizeof(BigValueDataHeader)) {
-        *wire_node = 0;
-        return true;
-      }
-      const auto* bv_hdr =
-          reinterpret_cast<const BigValueDataHeader*>(leaf->vdata());
-      if (bv_hdr->value_size > _big_value._max_size) {
-        *wire_node = 0;
-        return true;
-      }
-      _big_value.increment_trie_count();
-    }
-    return true;
-  }
-
-  // Handle a wire trie node: bounds-check, _hash compare, prune or recurse.
-  // Always adds to _prune_paths on _hash match (trie ACK tells sender to
-  // prune entire subtree).
-  // Called after _compare_wire_with_local has validated wire_node pointer and
-  // resolved-pointer bounds.
-  bool _compare_trie_wire_with_local(TempOffset* wire_node,
-                                     const char* buffer_start,
-                                     const char* buffer_end,
-                                     std::string& path) {
-    auto* trie = wire_node->template resolve<TempTrieNode>();
-    // Bounds-check the fixed trie header first
-    if ((char*)(trie + 1) > buffer_end) {
-      *wire_node = 0;
-      return true;
-    }
-    // Bounds-check the full trie node including compressed path and child array
-    if ((char*)trie + trie->size() > buffer_end) {
-      *wire_node = 0;
-      return true;
-    }
-
-    size_t path_len = path.size();
-    const uint8_t* wire_hash = trie->_hash;
-    path.append((char*)trie->prefix(), trie->prefix_len());
-
-    // Compare _hash from _hash trie at this path
-    const uint8_t* local_hash = _hash_lookup.find(path, TRIE);
-    if (local_hash && std::memcmp(wire_hash, local_hash, HASH_SIZE) == 0) {
-      // Hashes match — zero wire node and tell sender to prune subtree
-      *wire_node = 0;
-      _prune_paths.emplace_back(path, false);
-      path.resize(path_len);
-      return true;
-    }
-
-    // Hashes differ — iterate through children
-    TempOffset* wire_array = trie->branch_offsets();
-    int count = trie->branch_count();
-
-    // Bounds-check the trie's child array against the buffer
-    if ((char*)(wire_array + count) >
-        buffer_end) {  // LCOV_EXCL_LINE — same as size() check
-      // Array extends past buffer — prune the whole trie node
-      *wire_node = 0;         // LCOV_EXCL_LINE
-      path.resize(path_len);  // LCOV_EXCL_LINE
-      return true;            // LCOV_EXCL_LINE
-    }
-
-    // All children start as pending; decrement as each is handled
-    _pending_children += count;
-
-    // path already includes the full compressed prefix (appended above
-    // during _hash lookup).  Children will append their own key/compressed.
-
-    for (int i = 0; i < count; ++i) {
-      TempOffset* child_offset = wire_array + i;
-
-      if (!*child_offset) {
-        continue;  // Not yet received, stays pending
-      }
-
-      assert(child_offset->is_relative() &&
-             "Child offsets in wire format must be relative");
-
-      if (!_compare_wire_with_local(child_offset, buffer_start, buffer_end,
-                                    path)) {
-        path.resize(path_len);  // LCOV_EXCL_LINE
-        return false;           // LCOV_EXCL_LINE
-      }
-    }
-    // Note: partially-pruned skeleton tries (some children zeroed) are
-    // safe — _Merger::merge_into_trie() skips zero-offset src branches
-    // for both shared and src-only cases.
-
-    // Restore path to original length (remove compressed portion we added)
-    path.resize(path_len);
-    return true;
-  }
-
-  // Compare wire node with local node, collect paths where we need more data.
-  // Common preamble: bounds-check wire_node, decrement _pending_children,
-  // validate resolved pointer.  Dispatches to leaf/trie-specific methods.
-  bool _compare_wire_with_local(TempOffset* wire_node, const char* buffer_start,
-                                const char* buffer_end, std::string& path) {
-    if ((char*)wire_node < buffer_start ||
-        (char*)(wire_node + 1) > buffer_end) {
-      // wire_node itself is out of bounds — malformed message from sender
-      return false;  // LCOV_EXCL_LINE
-    }
-
-    --_pending_children;
-
-    // Bounds-check the resolved pointer
-    if (*wire_node == 0) {
-      return true;  // No node — nothing to compare
-    }
-    char* resolved = wire_node->template resolve<char>();
-    if (resolved < buffer_start || resolved >= buffer_end) {
-      // Relative offset points outside the buffer — malformed message
-      return false;
-    }
-
-    if (wire_node->type() == LEAF) {
-      return _compare_leaf_wire_with_local(wire_node, buffer_end, path);
-    }
-    return _compare_trie_wire_with_local(wire_node, buffer_start, buffer_end,
-                                         path);
-  }
-
-  // Handle transition from one db_type to another (e.g., DB_MAIN → DB_DELETION)
-  // Defers any pending temp data from the previous phase (no merge, no
-  // transaction).
   void _transition_db_type(DbType new_db_type) {
     LEAVES_INTERNAL_LOG(
         LEAVES_LOG_DEBUG,
         "Receiver db_type transition: %d -> %d (session=%llu)\n",
         (int)_current_db_type, (int)new_db_type,
         (unsigned long long)_session_id);
-    // Hold main trie data pending merge — no transaction is started,
-    // data stays in memory until COMPLETE.
-    _hold_pending_main();
-
-    // Reset state for the new phase
-    _pending_children = 0;
-    _new_leaves = 0;
-    _first_trie = true;
-    _prune_paths.clear();
-    _big_value.reset_trie_count();
-
     _current_db_type = new_db_type;
 
     // Point _hash lookup at the correct _hash trie root for the new db type
@@ -1807,10 +1239,9 @@ struct ReplicationReceiverFSM {
   }
 
   // After any cursor operation that calls _set_txn() (update(),
-  // start_transaction()), re-set the cursor root if we're in the deletion
-  // phase.
-  void _ensure_cursor_root() {
-    if (_current_db_type == DbType::DB_DELETION) {
+  // start_transaction()), re-set the cursor root for a deletion phase.
+  void _ensure_cursor_root(DbType db_type) {
+    if (db_type == DbType::DB_DELETION) {
       if constexpr (requires { _txn->deletion_root; }) {
         using Transaction = typename DB::Transaction;
         auto* txn = static_cast<Transaction*>(&*_cursor->_txn);
@@ -1819,164 +1250,123 @@ struct ReplicationReceiverFSM {
     }
   }
 
-  // Hold main trie data pending merge.  The data stays in memory
-  // until _merge_all_phases() is called.
-  // Safe to call multiple times — second call is a no-op if _temp_root
-  // was already cleared.
-  void _hold_pending_main() {
-    if (!_temp_root) return;
-
-    // Nothing new received — clear the skeleton root so
-    // _merge_all_phases() returns early without starting a
-    // transaction (which would trigger on_commit spuriously).
-    if (_new_leaves == 0) {
-      _temp_root = 0;
-      return;
-    }
-
-    // Only one pending main trie root is supported (one main-to-deletion
-    // transition). If this fires, the protocol was changed to allow
-    // multiple deferrals.
-    assert(_pending_main_root == nullptr &&
-           "double hold: only one pending main root is supported");
-
-    LEAVES_INTERNAL_LOG(
-        LEAVES_LOG_DEBUG,
-        "Receiver hold_pending_main: session_id=%llu new_leaves=%zu\n",
-        (unsigned long long)_session_id, _new_leaves);
-
-    // Save the resolved root pointer and type before clearing _temp_root.
-    // The pointer is into the temp buffer memory which we keep alive.
-    _pending_main_root = _temp_root.template resolve<char>();
-    _pending_main_root_type = _temp_root.type();
-
-    // Move temp buffers to pending main storage (memory stays at same addr)
-    for (auto& buf : _temp_buffers) {
-      _pending_main_buffers.push_back(std::move(buf));
-    }
-    _temp_buffers.clear();
-    _temp_root = 0;
-    _new_leaves = 0;
-    _alloc_receive_buffer();
-  }
-
-  // Merge a single wire trie phase into the local trie.
+  // Merge staged records into the local trie.
   // If is_deletion_phase, sets up main_cursor/bigmemory so that merged
   // deletion entries are applied to the main trie within the same transaction.
   // Otherwise performs a standard merge with big value storage.
-  void _merge_phase(char* wire_root, uint8_t wire_root_type,
+  void _merge_phase(_ReceivedReplicationTrie<DB>& phase,
                     bool is_deletion_phase) {
     LEAVES_INTERNAL_LOG(
         LEAVES_LOG_DEBUG,
         "Receiver merge_phase: session_id=%llu is_deletion=%d\n",
         (unsigned long long)_session_id, (int)is_deletion_phase);
-    _temp_root.set_relative(wire_root);
-    _temp_root.type((NodeTypes)wire_root_type);
-    _wire_cursor.clear();
-    _cursor->clear();
-
+    std::optional<_Cursor<typename DB::CursorTraits>> main_cursor;
     if (is_deletion_phase) {
       using Transaction = typename DB::Transaction;
       auto* txn = static_cast<Transaction*>(&*_cursor->_txn);
-      using CursorTraits_ = typename DB::CursorTraits;
-      _Cursor<CursorTraits_> main_cursor(_db, &txn->root);
-      using BigMemoryType = _BigMemory<_Cursor<CursorTraits_>>;
-      BigMemoryType bigmem(_db, &txn->bigmem);
-      _merge_policy.main_cursor = &main_cursor;
-      _merge_policy.bigmemory = &bigmem;
-
-      // Deletion trie has no big values; no need for big value storage
-      _Merger<LocalCursor, WireCursor, MergePolicy> merger(
-          *_cursor, _wire_cursor, _merge_policy);
-      merger.exec();
-
-      _merge_policy.main_cursor = nullptr;
-      _merge_policy.bigmemory = nullptr;
-    } else {
-      _merge_policy.set_big_value_storage(
-          &_big_value._offsets, _db, _big_value.using_tmp_area(),
-          _big_value.tmp_area_data(), _big_value.area_size());
-      _Merger<LocalCursor, WireCursor, MergePolicy> merger(
-          *_cursor, _wire_cursor, _merge_policy);
-      merger.exec();
+      main_cursor.emplace(_db, &txn->root);
+      _merge_policy.main_cursor = &*main_cursor;
+      _merge_policy.bigmemory = &_cursor->get_bigmemory();
     }
+
+    auto& staged = *phase._staging_cursor;
+    staged.clear();
+    _cursor->clear();
+    _Merger<LocalCursor, typename _ReceivedReplicationTrie<DB>::StagingDB::Cursor,
+            MergePolicy>
+        merger(*_cursor, staged, _merge_policy);
+    merger.exec();
+    _merge_policy._staged_value_owner = nullptr;
+    _merge_policy.main_cursor = nullptr;
+    _merge_policy.bigmemory = nullptr;
   }
 
-  // Clear merge-related state after a successful merge or when aborting
-  // a replication session.  Leaves _merge_policy intact for the next
-  // round.  Callers are responsible for freeing temp buffers and
-  // releasing the _hash trie / replication slot.
-  void _clear_merge_state() {
+  void _clear_trie_state() {
     LEAVES_INTERNAL_LOG(LEAVES_LOG_DEBUG,
-                        "Receiver clear_merge_state: session_id=%llu\n",
+                        "Receiver clear_trie_state: session_id=%llu\n",
                         (unsigned long long)_session_id);
-    _temp_root = 0;
-    _pending_main_buffers.clear();
-    _big_value.clear();
+    _merge_policy._staged_value_owner = nullptr;
+    _main_trie.clear();
+    _deletion_trie.clear();
   }
 
   // Merge all phases (deletion trie + pending main trie) in one
-  // short atomic transaction.  Called at COMPLETE or fraction-complete.
+  // atomic transaction, called at COMPLETE.
   //
   // Deletion trie is merged FIRST so that any re-inserted keys are
   // restored by the subsequent main trie merge (Phase 2).
   // Returns true on success, false on error (already reported via
   // _transition_to_error).  Callers must check and skip post-merge work.
   bool _merge_all_phases() {
-    bool has_pending_main = (_pending_main_root != nullptr);
-    bool has_current = (_temp_root != 0);
+    bool has_main = _main_trie.has_data();
+    bool has_deletion = _deletion_trie.has_data();
 
     LEAVES_INTERNAL_LOG(LEAVES_LOG_DEBUG,
-                        "Merging phases: pending_main=%d, current=%d\n",
-                        has_pending_main, has_current);
+                        "Merging phases: main=%d, deletion=%d\n",
+                        has_main, has_deletion);
 
-    if (!has_pending_main && !has_current) return true;
+    if (!has_main && !has_deletion) return true;
 
     try {
-      _cursor->start_transaction(false, false, TransactionOrigin::merge);
-      // Link pre-allocated big value multi-area to this transaction
-      // (must happen before any merge phase that references big values)
-      _big_value.link_area(_db, _replication_slot);
-
+      if (!_cursor->start_transaction(false, false, TransactionOrigin::merge)) {
+        throw std::runtime_error("Replication merge transaction start rejected");
+      }
       // Snapshot the local deletion trie root so may_add_leaf() can reject
       // re-delivery of locally deleted keys during main trie merge.
+      typename DB::CursorTraits::offset_e deletion_root{};
+      std::optional<_Cursor<typename DB::CursorTraits>> deletion_cursor;
       if constexpr (requires {
                       std::declval<typename DB::Transaction>().deletion_root;
                     }) {
         using Transaction = typename DB::Transaction;
         auto* txn = static_cast<Transaction*>(&*_cursor->_txn);
-        _merge_policy._deletion_root_snapshot = txn->deletion_root;
+        deletion_root = txn->deletion_root;
+        if (deletion_root) {
+          deletion_cursor.emplace(_db, &deletion_root);
+          _merge_policy._deletion_cursor = &*deletion_cursor;
+        }
       }
 
-      // Phase 1: Merge current wire data (deletion trie or main trie)
-      if (has_current) {
-        // Switch cursor root to deletion trie within the same transaction
-        _ensure_cursor_root();
-        _merge_phase(_temp_root.template resolve<char>(), _temp_root.type(),
-                     _current_db_type == DbType::DB_DELETION);
+      if (has_deletion) {
+        _ensure_cursor_root(DbType::DB_DELETION);
+        _merge_phase(_deletion_trie, true);
       }
 
-      // Phase 2: Merge pending main trie data
-      if (has_pending_main) {
-        // If Phase 1 switched cursor to deletion trie, switch back to main
-        if (has_current) {
+      if (has_main) {
+        if (has_deletion) {
           using Transaction = typename DB::Transaction;
           auto* txn = static_cast<Transaction*>(&*_cursor->_txn);
           _cursor->set_root(&txn->root);
         }
 
-        _merge_phase(_pending_main_root, _pending_main_root_type, false);
-        _pending_main_root = nullptr;
-        _pending_main_root_type = 0;
+        _merge_phase(_main_trie, false);
       }
 
-      _merge_policy._deletion_root_snapshot = {};
-      _cursor->commit(false, TransactionOrigin::merge);
+      _merge_policy._deletion_cursor = nullptr;
+      if (!_cursor->commit(false, TransactionOrigin::merge)) {
+        throw std::runtime_error("Replication merge transaction commit rejected");
+      }
     } catch (const std::exception& e) {
-      _merge_policy._deletion_root_snapshot = {};
-      _cursor->rollback(TransactionOrigin::merge);
-      _temp_root = 0;
-      _big_value.clear();
+      _merge_policy._deletion_cursor = nullptr;
+      _merge_policy.main_cursor = nullptr;
+      _merge_policy.bigmemory = nullptr;
+      bool rolled_back = true;
+      try {
+        if (_cursor->is_transaction_active())
+          rolled_back = _cursor->rollback(TransactionOrigin::merge);
+      } catch (const std::exception& rollback_error) {
+        std::string reason = std::string(e.what()) +
+                             "; replication merge rollback failed: " +
+                             rollback_error.what();
+        _transition_to_error(ReplicationError::INTERNAL_ERROR, reason.c_str());
+        return false;
+      }
+      if (!rolled_back) {
+        std::string reason = std::string(e.what()) +
+                             "; replication merge rollback rejected";
+        _transition_to_error(ReplicationError::INTERNAL_ERROR, reason.c_str());
+        return false;
+      }
       _transition_to_error(ReplicationError::INTERNAL_ERROR, e.what());
       return false;
     }
@@ -1990,7 +1380,7 @@ struct ReplicationReceiverFSM {
     _request_builder.begin(_session_id, _current_db_type);
 
     // Add all paths where hashes matched (sender should prune these)
-    for (const auto& [path, is_leaf] : _prune_paths) {
+    for (const auto& [path, is_leaf] : _phase().prune_paths) {
       if (path.size() > 0x7fffu) {
         _transition_to_error(ReplicationError::RESOURCE_LIMIT,
                              "Replication ACK path exceeds wire limit");
@@ -2002,45 +1392,12 @@ struct ReplicationReceiverFSM {
     LEAVES_INTERNAL_LOG(
         LEAVES_LOG_DEBUG,
         "Receiver sending SUBTRIE_ACK: session_id=%llu prune_paths=%zu\n",
-        (unsigned long long)_session_id, _prune_paths.size());
+        (unsigned long long)_session_id, _phase().prune_paths.size());
 
-    _prune_paths.clear();
+    _phase().prune_paths.clear();
 
     _msg_builder.begin(ReplicationMsgType::SUBTRIE_ACK, _session_id);
     _msg_builder.append_payload(_request_builder.finalize());
-    _transport->send(_msg_builder.data(), _msg_builder.size());
-  }
-
-  // Merge current fraction, commit so next round sees updated hashes,
-  // reset temp state, and tell sender to restart from root.
-  // Always commits — the next round needs to see the merged state.
-  void _send_fraction_complete() {
-    LEAVES_INTERNAL_LOG(LEAVES_LOG_DEBUG,
-                        "Receiver sending FRACTION_COMPLETE: session_id=%llu "
-                        "(memory budget exceeded)\n",
-                        (unsigned long long)_session_id);
-    // Merge all accumulated data (pending main + current) in one transaction.
-    if (!_merge_all_phases()) return;  // error already reported
-    _clear_merge_state();
-
-    // Re-acquire _hash trie so next round sees the freshly merged state.
-    _db->release_hash_trie(_txn);
-    _txn = _db->acquire_hash_trie();
-
-    // Reset _hash lookup cursor — the old _hash trie pages may have been
-    // freed/reused, so the cursor's keep_stack() cache is stale.
-    auto& hc = _db->_header->hash_control;
-    _hash_lookup.set_root(_current_db_type == DbType::DB_DELETION
-                              ? &hc.deletion_hash_root
-                              : &hc.hash_root);
-
-    // Reset temp DB for the next fraction
-    _free_temp_buffers();
-    _pending_children = 0;
-    _new_leaves = 0;
-    _first_trie = true;
-    _prune_paths.clear();
-    _msg_builder.begin(ReplicationMsgType::FRACTION_COMPLETE, _session_id);
     _transport->send(_msg_builder.data(), _msg_builder.size());
   }
 
@@ -2053,19 +1410,13 @@ struct ReplicationReceiverFSM {
     _state = State::ERR;
     _error = error;
 
-    // Discard pending main data
-    _pending_main_root = nullptr;
-    _pending_main_root_type = 0;
-    _pending_main_buffers.clear();
-
-    // Release slot — returns any un-merged big value areas to the pool
-    _replication_slot.release();
+    // Remove any temporary big-value storage.
+    _big_value.abort();
 
     // Prevent double-release in destructor: _txn is now null
     _txn = nullptr;
 
-    // Free temp buffers on error
-    _free_temp_buffers();
+    _clear_trie_state();
 
     if (_session_id != 0) {
       _msg_builder.begin(ReplicationMsgType::ERR, _session_id);

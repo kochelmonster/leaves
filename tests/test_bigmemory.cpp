@@ -72,6 +72,44 @@ struct TestStorage {
   }
 };
 
+BOOST_AUTO_TEST_CASE(test_inline_limit_with_long_and_existing_keys) {
+  TestStorage storage;
+  auto* db = storage.db->open("test");
+  auto cursor = db->create_cursor();
+  constexpr size_t max_page =
+      TestTraits::PAGE_SIZES[TestTraits::PAGE_SIZES_COUNT - 1];
+  constexpr size_t overhead =
+      sizeof(TestTraits::PageHeader) + TestTraits::LeafNode::HEADER_SIZE;
+  const std::string key(200, 'a');
+  const std::string sibling = key + "b";
+  const std::string boundary(max_page - overhead - key.size(), 'v');
+  const std::string above(boundary.size() + 1, 'w');
+  const std::string long_key(256, 'x');
+  const std::string long_value(max_page - overhead - 255 + 1, 'z');
+
+  cursor->find(Slice(key));
+  cursor->value(Slice(boundary));
+  BOOST_CHECK(!cursor->stack.back().leaf()->is_big());
+  cursor->find(Slice(sibling));
+  cursor->value("sibling");
+  cursor->find(Slice(key));
+  cursor->value(Slice(above));
+  BOOST_CHECK(cursor->stack.back().leaf()->is_big());
+  cursor->find(Slice(long_key));
+  cursor->value(Slice(long_value));
+  BOOST_CHECK(cursor->stack.back().leaf()->is_big());
+  cursor->find(Slice(sibling));
+  cursor->remove();
+  BOOST_REQUIRE(cursor->commit());
+
+  cursor->find(Slice(key));
+  BOOST_REQUIRE(cursor->is_valid());
+  BOOST_CHECK(cursor->value() == Slice(above));
+  cursor->find(Slice(long_key));
+  BOOST_REQUIRE(cursor->is_valid());
+  BOOST_CHECK(cursor->value() == Slice(long_value));
+}
+
 BOOST_AUTO_TEST_CASE(test_big_allocs) {
   TestStorage storage;
   auto db = storage.db->open("test");

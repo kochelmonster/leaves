@@ -156,6 +156,27 @@ struct PublicMergerFixture : MergerPreparation {
   }
 };
 
+BOOST_FIXTURE_TEST_CASE(test_merger_nested_overwrite_preserves_snapshot,
+                        PublicMergerFixture) {
+  for (int i = 0; i < 80; ++i) {
+    std::string key = "key_" + std::to_string(i);
+    put(destination, Slice(key), "old");
+  }
+  BOOST_REQUIRE(destination.commit());
+  put(source, "key_10", "new");
+  BOOST_REQUIRE(source.commit());
+  auto observer = destination_db.cursor();
+
+  BOOST_REQUIRE(destination.start_transaction());
+  Merger merger(destination, source);
+  BOOST_REQUIRE(merger.exec());
+  check_value(observer, "key_10", "old");
+  BOOST_REQUIRE(destination.commit());
+  check_value(observer, "key_10", "old");
+  observer.update();
+  check_value(observer, "key_10", "new");
+}
+
 BOOST_AUTO_TEST_SUITE(set_operations)
 
 template <typename Cursor>
@@ -735,6 +756,57 @@ BOOST_FIXTURE_TEST_CASE(test_public_merger_custom_policy, PublicMergerFixture) {
     result.find(key);
     BOOST_CHECK(!result.is_valid());
   }
+}
+
+BOOST_FIXTURE_TEST_CASE(test_merger_rejected_divergence_preserves_destination,
+                        PublicMergerFixture) {
+  struct RejectPolicy : StandardMergePolicy {
+    bool reject_tries = false;
+    bool may_add_leaf(const std::string&, const Slice&, bool) { return false; }
+    bool may_add_trie(const std::string&) { return !reject_tries; }
+  };
+  for (int scenario = 0; scenario < 6; ++scenario) {
+    auto src = storage->open("reject source " + std::to_string(scenario)).cursor();
+    auto dst = storage->open("reject destination " + std::to_string(scenario)).cursor();
+    const std::string value(12000, 'v');
+    put(src, "common-new-a", "new");
+    if (scenario >= 2) put(src, "common-new-b", "new");
+    BOOST_REQUIRE(src.commit());
+    put(dst, "common-old-a", value);
+    if (scenario % 2) put(dst, "common-old-b", "other");
+
+    RejectPolicy policy;
+    policy.reject_tries = scenario >= 4;
+    Merger merger(dst, src);
+    BOOST_REQUIRE(merger.exec(policy));
+    check_value(dst, "common-old-a", value);
+    if (scenario % 2) check_value(dst, "common-old-b", "other");
+    put(dst, "unrelated", "value");
+    BOOST_REQUIRE(dst.commit());
+    check_value(dst, "common-old-a", value);
+    if (scenario % 2) check_value(dst, "common-old-b", "other");
+    dst.find("common-new-a");
+    BOOST_CHECK(!dst.is_valid());
+  }
+}
+
+BOOST_FIXTURE_TEST_CASE(test_merger_divergence_preserves_big_value_snapshot,
+                        PublicMergerFixture) {
+  const std::string value(12000, 'v');
+  put(destination, "common-old", value);
+  BOOST_REQUIRE(destination.commit());
+  auto observer = destination_db.cursor();
+  put(source, "common-new", "new");
+  BOOST_REQUIRE(source.commit());
+  BOOST_REQUIRE(destination.start_transaction());
+  Merger merger(destination, source);
+  BOOST_REQUIRE(merger.exec());
+  check_value(observer, "common-old", value);
+  check_value(destination, "common-old", value);
+  BOOST_REQUIRE(destination.commit());
+  check_value(observer, "common-old", value);
+  check_value(destination, "common-old", value);
+  check_value(destination, "common-new", "new");
 }
 
 BOOST_FIXTURE_TEST_CASE(test_public_merger_equal_value_preserves_leaf,

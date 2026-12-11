@@ -50,6 +50,7 @@ namespace bp = boost::process;
 
 #include "test.hpp"
 #include "test_multiprocess_shared.hpp"
+#include "leaves/intern/replication/_replication_staging_db.hpp"
 
 using namespace leaves;
 
@@ -267,6 +268,44 @@ BOOST_AUTO_TEST_CASE(test_mp_sanitize_after_crash_during_transaction) {
                         "key " << mkkey(kPreCrashKeys + i)
                                << " from interrupted transaction should not exist");
   }
+}
+
+BOOST_AUTO_TEST_CASE(test_mp_recover_abandoned_replication_staging) {
+  MpPrep p;
+  create_db();
+  auto child = spawn_child("crash-during-replication-staging",
+                           {"crash-during-replication-staging"});
+  BOOST_REQUIRE(wait_crash(child));
+
+  auto storage = std::make_unique<StorageImpl>(MP_FILE);
+  std::vector<std::string> names;
+  storage->list_dbs(names);
+  auto it = std::find_if(names.begin(), names.end(), [](const auto& name) {
+    return name.starts_with(_ReplicationStaging<StorageImpl>::PREFIX);
+  });
+  BOOST_REQUIRE(it != names.end());
+  auto* orphan = storage->open<_ReplicationStagingDB>(*it);
+  auto orphan_area = orphan->_header->area_list_head_multi;
+  BOOST_REQUIRE(orphan_area);
+
+  auto before = storage->alloc_multi_area(2 * StorageImpl::AREA_SIZE);
+  BOOST_CHECK_NE(uint64_t(storage->resolve(before)), uint64_t(orphan_area));
+  _ReplicationStaging<StorageImpl> session(*storage);
+  session.open();
+  std::vector<uint64_t> free_areas;
+  offset_t current = storage->_memory->area_pool.multi_areas.get_head();
+  while (current) {
+    uint64_t off = uint64_t(current);
+    BOOST_REQUIRE(std::find(free_areas.begin(), free_areas.end(), off) ==
+                  free_areas.end());
+    free_areas.push_back(off);
+    auto* area = reinterpret_cast<Area*>((char*)storage->_memory + off);
+    current = area->next;
+  }
+  BOOST_CHECK_EQUAL(
+      std::count(free_areas.begin(), free_areas.end(), uint64_t(orphan_area)),
+      1);
+  session.close();
 }
 
 // ---------------------------------------------------------------------------

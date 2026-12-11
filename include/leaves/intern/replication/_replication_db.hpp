@@ -19,13 +19,10 @@ namespace leaves {
 // - hash_mem_manager: Separate memory manager for _hash trie (independent of
 // data transactions)
 // - hash_root: Root offset of the _hash trie
-// - replication_slots: Fixed-size slot array for crash-safe big-value anchoring
 //
 // The _hash trie uses its own memory manager so _hash updates don't interfere
 // with data trie transactions.
 //
-// MAX_REPLICATION_SLOTS is read from Storage_::Traits if available,
-// defaulting to 8 (= 64 bytes of offset_t).
 template <typename Storage_>
 struct _ReplicationDBHeader : public _DBHeader<Storage_> {
   using Traits = typename Storage_::Traits;
@@ -33,22 +30,6 @@ struct _ReplicationDBHeader : public _DBHeader<Storage_> {
   // Hash updates are serialized by HashTrieControl::update_lock, so the
   // _hash trie allocator intentionally uses a single manager.
   using HashMemManager = _MemManager<Traits>;
-
-  // Detect MAX_REPLICATION_SLOTS from Traits, default to 8
-  template <typename T, typename = void>
-  struct get_max_replication_slots : std::integral_constant<uint16_t, 8> {};
-
-  template <typename T>
-  struct get_max_replication_slots<
-      T, std::void_t<decltype(T::MAX_REPLICATION_SLOTS)>>
-      : std::integral_constant<uint16_t, T::MAX_REPLICATION_SLOTS> {};
-
-  static constexpr uint16_t MAX_REPLICATION_SLOTS =
-      get_max_replication_slots<Traits>::value;
-
-  // Sentinel value written by _claim_slot() via atomic CAS before the
-  // real area offset is known.  sanitize() must skip these.
-  static constexpr uint64_t REPLICATION_SLOT_SENTINEL = 1;
 
   // Hash trie control: synchronization, storage, and root offsets.
   //
@@ -78,9 +59,6 @@ struct _ReplicationDBHeader : public _DBHeader<Storage_> {
     }
   } hash_control;
 
-  // Each slot holds the offset of one pre-merge multi-area.
-  // 0 = slot is free, SENTINEL = claimed but no area yet.
-  offset_t replication_slots[MAX_REPLICATION_SLOTS];
 };
 
 // _ReplicationTransaction: Extends _Transaction with a deletion_root
@@ -345,14 +323,13 @@ struct _ReplicationDB
       this->_storage.wait_idle();
   }
 
-  // Override sanitize() to also recover orphaned replication anchors.
+  // Reset hash synchronization state after reopening.
   void sanitize() {
     Base::sanitize();
 
     // Reset _hash trie synchronization primitives (stale lock/ref after reopen)
     this->_header->hash_control.reset();
 
-    _sanitize_replication_anchors();
     this->flush();
   }
 
@@ -454,28 +431,6 @@ struct _ReplicationDB
                                                     std::memory_order_acq_rel);
   }
 
-  void _sanitize_replication_anchors() {
-    constexpr auto N = Base::Header::MAX_REPLICATION_SLOTS;
-    constexpr uint64_t SENTINEL = Base::Header::REPLICATION_SLOT_SENTINEL;
-    for (uint16_t i = 0; i < N; ++i) {
-      auto& slot = this->_header->replication_slots[i];
-      if (slot._offset == SENTINEL) {
-        // Sentinel: slot was claimed but no area allocated yet — just clear.
-        slot = 0;
-      } else if (slot) {
-        // Zero the area's next pointer so the pool's linked list stays
-        // consistent (the crash may have left a stale forward link).
-        auto area = this->template resolve<Area>(&slot, WRITE);
-        area->next = 0;
-        this->make_dirty(area);
-        offset_t head = this->resolve(area);
-        this->_storage.return_multi_areas(head, head);
-        slot = 0;
-      }
-    }
-    this->make_dirty(this->_header);
-  }
-
   struct PurgeResult {
     size_t purged;
     uint64_t oldest_remaining_ts;  // 0 = deletion trie empty
@@ -551,7 +506,7 @@ struct _ReplicationDB
     // Clear the interrupt that our own start_transaction() just set
     // (we are still _in_purge, so it would self-interrupt immediately).
     _purge_interrupt.store(false, std::memory_order_relaxed);
-    auto& del_cursor = cursor->get_deletion_cursor();
+    auto del_cursor = cursor->get_deletion_cursor();
 
     size_t purged = 0;
     uint64_t oldest_ts = 0;
@@ -589,38 +544,43 @@ struct _ReplicationDB
 };
 
 // _ReplicationCursor: Extends _TransactionalCursor with deletion tracking
-// On remove(), inserts the deleted key into the deletion trie before
-// deleting from the main trie. The deletion trie stores keys with a
-// timestamp value recording when the deletion occurred.
+// On remove(), records the deletion. Writing the key again clears its marker.
 
 template <typename Traits_>
 struct _ReplicationCursor : public _TransactionalCursor<Traits_> {
   using Base = _TransactionalCursor<Traits_>;
   using DB = typename Traits_::DB;
-  using txn_ptr = typename DB::txn_ptr;
   using offset_e = typename Traits_::offset_e;
-  using Transition = typename Base::Cursor::Transition;
-  using LeafNode = typename Transition::LeafNode;
-  using BigValue = typename Base::BigValue;
-  using BigMemory = typename Base::BigMemory;
   using Transaction = typename DB::Transaction;
 
-  // Internal cursor for the deletion trie (non-transactional, shares the
-  // same DB/transaction as the main cursor)
   using DeletionCursor = _Cursor<Traits_>;
-
-  // Lazily initialized deletion cursor
-  std::unique_ptr<DeletionCursor> _deletion_cursor;
 
   _ReplicationCursor(DB* db, offset_e* root) : Base(db, root) {}
 
-  DeletionCursor& get_deletion_cursor() {
-    if (!_deletion_cursor) {
-      auto* txn = static_cast<Transaction*>(&*this->_txn);
-      _deletion_cursor =
-          std::make_unique<DeletionCursor>(this->_db, &txn->deletion_root);
-    }
-    return *_deletion_cursor;
+  using Base::value;
+
+  DeletionCursor get_deletion_cursor() {
+    auto* txn = static_cast<Transaction*>(&*this->_txn);
+    return DeletionCursor(this->_db, &txn->deletion_root);
+  }
+
+  void _clear_deletion() {
+    auto* txn = static_cast<Transaction*>(&*this->_txn);
+    if (!txn->deletion_root) return;
+    auto del_cursor = get_deletion_cursor();
+    del_cursor.find(this->key());
+    if (del_cursor.is_valid()) del_cursor.remove();
+  }
+
+  void value(const Slice& value) {
+    Base::value(value);
+    _clear_deletion();
+  }
+
+  void* reserve(size_t size) {
+    void* result = Base::reserve(size);
+    _clear_deletion();
+    return result;
   }
 
   void remove(Slice meta = Slice()) {
@@ -637,7 +597,7 @@ struct _ReplicationCursor : public _TransactionalCursor<Traits_> {
     // Write to the deletion trie BEFORE Base::remove(), because the
     // deleter modifies current_key and COW may invalidate cursor stacks.
     // The aspect gate above ensures no spurious entries on rejection.
-    auto& del_cursor = get_deletion_cursor();
+    auto del_cursor = get_deletion_cursor();
     del_cursor.find(this->key());
 
     // Layout: [uint64_le timestamp][meta bytes...]
@@ -659,15 +619,6 @@ struct _ReplicationCursor : public _TransactionalCursor<Traits_> {
 
     // Delegate to base — skip aspect (already checked above).
     Base::template remove<false>();
-  }
-
-  // Override _set_txn to also update the deletion cursor's root
-  void _set_txn(txn_ptr& txn) {
-    Base::_set_txn(txn);
-    if (_deletion_cursor) {
-      auto* rtxn = static_cast<Transaction*>(&*txn);
-      _deletion_cursor->set_root(&rtxn->deletion_root);
-    }
   }
 };
 

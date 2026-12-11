@@ -88,6 +88,54 @@ struct APIFixture {
 
 BOOST_AUTO_TEST_SUITE(ReplicationPublicAPI)
 
+BOOST_FIXTURE_TEST_CASE(test_local_deletion_does_not_corrupt_other_value,
+                        APIFixture) {
+  auto src_path = temp_dir / "reject-src.lvs";
+  auto dst_path = temp_dir / "reject-dst.lvs";
+  auto src_storage = MapStorage::create(src_path.c_str());
+  auto dst_storage = MapStorage::create(dst_path.c_str());
+  auto src = src_storage->open<MapStorage::ReplicationDB>("test");
+  auto dst = dst_storage->open<MapStorage::ReplicationDB>("test");
+  const std::string value(12000, 'v');
+  {
+    auto c = src.cursor();
+    c.find("common-new");
+    c.value("source");
+    BOOST_REQUIRE(c.commit());
+  }
+  {
+    auto c = dst.cursor();
+    c.find("common-old");
+    c.value(Slice(value));
+    c.find("common-new");
+    c.value("deleted");
+    BOOST_REQUIRE(c.commit());
+    c.find("common-new");
+    c.remove();
+    BOOST_REQUIRE(c.commit());
+  }
+  auto observer = dst.cursor();
+  LoopbackTransport st, rt;
+  st.set_peer(&rt);
+  rt.set_peer(&st);
+  EventTracker se, re;
+  ReplicationSender<MapStorage> sender(src);
+  ReplicationReceiver<MapStorage> receiver(dst);
+  receiver.begin(&rt, &re);
+  sender.begin(&st, &se);
+  run_replication(sender, receiver, st, rt);
+  BOOST_REQUIRE(re.completed);
+  BOOST_CHECK(!re.errored);
+  auto c = dst.cursor();
+  for (auto* reader : {&observer, &c}) {
+    reader->find("common-old");
+    BOOST_REQUIRE(reader->is_valid());
+    BOOST_CHECK(reader->value() == Slice(value));
+    reader->find("common-new");
+    BOOST_CHECK(!reader->is_valid());
+  }
+}
+
 // ============================================================================
 // Test: error state mapping (sender and receiver)
 // ============================================================================
@@ -204,6 +252,40 @@ BOOST_FIXTURE_TEST_CASE(test_mmap_replicate_basic, APIFixture) {
     BOOST_CHECK(c.is_valid());
     BOOST_CHECK_EQUAL(c.value().string(), "bar");
   }
+}
+
+BOOST_FIXTURE_TEST_CASE(test_large_message_replication, APIFixture) {
+  auto src_path = temp_dir / "large-src.lvs";
+  auto dst_path = temp_dir / "large-dst.lvs";
+  auto src_storage = MapStorage::create(src_path.c_str());
+  auto dst_storage = MapStorage::create(dst_path.c_str());
+  auto src = src_storage->open<MapStorage::ReplicationDB>("test");
+  auto dst = dst_storage->open<MapStorage::ReplicationDB>("test");
+  std::string value(1500 * 1024, 'x');
+  value[value.size() / 2] = 'y';
+  {
+    auto c = src.cursor();
+    c.find(Slice("large"));
+    c.value(Slice(value));
+    c.commit();
+  }
+
+  LoopbackTransport sender_tx, receiver_tx;
+  sender_tx.set_peer(&receiver_tx);
+  receiver_tx.set_peer(&sender_tx);
+  EventTracker sender_events, receiver_events;
+  ReplicationSender<MapStorage> sender(src);
+  ReplicationReceiver<MapStorage> receiver(dst);
+  receiver.begin(&receiver_tx, &receiver_events);
+  sender.begin(&sender_tx, &sender_events);
+  run_replication(sender, receiver, sender_tx, receiver_tx);
+
+  BOOST_REQUIRE(sender_events.completed);
+  BOOST_REQUIRE(receiver_events.completed);
+  auto c = dst.cursor();
+  c.find(Slice("large"));
+  BOOST_REQUIRE(c.is_valid());
+  BOOST_CHECK(c.value() == Slice(value));
 }
 
 // ============================================================================

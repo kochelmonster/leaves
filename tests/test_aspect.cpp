@@ -4,6 +4,7 @@
 #include <boost/test/included/unit_test.hpp>
 #include <cstring>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -17,6 +18,7 @@
 #include "leaves/intern/db/_check.hpp"
 #include "leaves/intern/replication/_replication_db.hpp"
 #include "leaves/intern/replication/_replication_fsm.hpp"
+#include "leaves/intern/replication/_replication_staging_db.hpp"
 #include "leaves/mmap.hpp"
 
 using namespace leaves;
@@ -61,6 +63,7 @@ struct TestAspect : public DefaultAspect {
     bool reject_start_txn = false;
     bool reject_commit = false;
     bool reject_rollback = false;
+    bool throw_rollback = false;
     bool reject_find = false;
     std::string write_buf;  // scratch buffer for value transformation
   };
@@ -79,6 +82,7 @@ struct TestAspect : public DefaultAspect {
     ctx.reject_start_txn = false;
     ctx.reject_commit = false;
     ctx.reject_rollback = false;
+    ctx.throw_rollback = false;
     ctx.reject_find = false;
   }
 
@@ -148,6 +152,7 @@ struct TestAspect : public DefaultAspect {
 
   template <typename DB>
   bool before_rollback(DB&, tid_t, TransactionOrigin, CursorContext& ctx) {
+    if (ctx.throw_rollback) throw std::runtime_error("rollback failure");
     return !ctx.reject_rollback;
   }
 
@@ -331,11 +336,13 @@ struct TestEvents : ReplicationEvents {
   bool completed = false;
   bool errored = false;
   ReplicationError error = ReplicationError::NONE;
+  std::string reason;
 
   void on_complete(uint64_t, size_t) override { completed = true; }
-  void on_error(uint64_t, ReplicationError err, const char*) override {
+  void on_error(uint64_t, ReplicationError err, const char* message) override {
     errored = true;
     error = err;
+    reason = message ? message : "";
   }
   void on_progress(uint64_t, size_t, size_t) override {}
 };
@@ -347,11 +354,16 @@ static void run_protocol(Sender& sender, Receiver& receiver, TestTransport& st,
     bool activity = false;
     while (rt.has_message()) {
       auto msg = rt.receive();
-      auto& buf = receiver.receive_buffer();
-      size_t n = std::min(msg.size(), buf.available());
-      std::memcpy(buf.write_ptr(), msg.data(), n);
-      buf.advance(n);
-      receiver.on_data_received();
+      size_t offset = 0;
+      while (offset < msg.size()) {
+        auto& buf = receiver.receive_buffer();
+        size_t n = (std::min)(msg.size() - offset, buf.available());
+        BOOST_REQUIRE_GT(n, 0u);
+        std::memcpy(buf.write_ptr(), msg.data() + offset, n);
+        buf.advance(n);
+        offset += n;
+        receiver.on_data_received();
+      }
       activity = true;
     }
     while (st.has_message()) {
@@ -720,6 +732,279 @@ BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(ReplicationAspectTests)
 
+BOOST_AUTO_TEST_CASE(test_staging_database_ignores_application_aspects) {
+  auto path = std::filesystem::current_path() /
+              ("test_replication_staging_aspect_" +
+               std::to_string(ReplicationTransferTrie<>::generate_session_id()) +
+               ".lvs");
+  const std::string value = "TAG:" + std::string(8192, 'v');
+
+  {
+    AspectMMap storage(path.c_str());
+    auto* staging = storage.open<_ReplicationStagingDB>("staging");
+    auto cursor = staging->create_cursor();
+    cursor->find("key");
+    cursor->value(Slice(value));
+    BOOST_REQUIRE(cursor->commit(true));
+    cursor->find("key");
+    BOOST_REQUIRE(cursor->is_valid());
+    BOOST_CHECK(cursor->value() == Slice(value));
+
+    cursor->find("rolled-back");
+    cursor->value("discard");
+    BOOST_REQUIRE(cursor->rollback());
+  }
+  {
+    AspectMMap storage(path.c_str());
+    auto* staging = storage.open<_ReplicationStagingDB>("staging");
+    auto cursor = staging->create_cursor();
+    cursor->find("key");
+    BOOST_REQUIRE(cursor->is_valid());
+    BOOST_CHECK(cursor->value() == Slice(value));
+    cursor->find("rolled-back");
+    BOOST_CHECK(!cursor->is_valid());
+
+    auto* destination = storage.open("destination");
+    auto dest_cursor = destination->create_cursor();
+    BOOST_REQUIRE(dest_cursor->start_transaction());
+    {
+      StandardMergePolicy policy;
+      _Merger<typename _DB<AspectMMap>::Cursor,
+              typename _ReplicationStagingDB<AspectMMap>::Cursor,
+              StandardMergePolicy>
+          merger(*dest_cursor, *cursor, policy);
+      merger.exec();
+    }
+    BOOST_REQUIRE(dest_cursor->commit());
+    cursor->find("key");
+    dest_cursor->find("key");
+    BOOST_REQUIRE(cursor->is_valid());
+    BOOST_REQUIRE(dest_cursor->is_valid());
+    BOOST_REQUIRE(cursor->stack.back().leaf()->is_big());
+    BOOST_REQUIRE(dest_cursor->stack.back().leaf()->is_big());
+    const auto* source_value =
+        reinterpret_cast<const _BigValue*>(cursor->stack.back().leaf()->vdata());
+    const auto* dest_value =
+        reinterpret_cast<const _BigValue*>(dest_cursor->stack.back().leaf()->vdata());
+    BOOST_CHECK_NE(uint64_t(source_value->chunk_offset),
+                   uint64_t(dest_value->chunk_offset));
+    cursor.reset();
+    storage.remove<_ReplicationStagingDB>("staging");
+    dest_cursor->find("key");
+    BOOST_REQUIRE(dest_cursor->is_valid());
+    BOOST_CHECK(dest_cursor->_raw_value() == Slice(value));
+  }
+  std::filesystem::remove(path);
+  path += ".sanitize.lock";
+  std::filesystem::remove(path);
+}
+
+BOOST_AUTO_TEST_CASE(test_staging_cleanup_keeps_active_and_user_databases) {
+  auto path = std::filesystem::current_path() /
+              ("test_replication_staging_cleanup_" +
+               std::to_string(ReplicationTransferTrie<>::generate_session_id()) +
+               ".lvs");
+  std::string orphan_name;
+  const std::string user_name = "~lrs_00000000_user";
+  {
+    AspectMMap storage(path.c_str());
+    orphan_name = std::format("~lrs_{:08x}_orphan", storage.sanitize_generation());
+    auto* orphan = storage.open<_ReplicationStagingDB>(orphan_name.c_str());
+    {
+      auto cursor = orphan->create_cursor();
+      cursor->find("key");
+      cursor->value("value");
+      BOOST_REQUIRE(cursor->commit(true));
+    }
+    auto* user = storage.open(user_name);
+    {
+      auto cursor = user->create_cursor();
+      cursor->find("key");
+      cursor->value("user");
+      BOOST_REQUIRE(cursor->commit(true));
+    }
+    _ReplicationStaging<AspectMMap> active(storage);
+    auto* active_db = active.open();
+    {
+      auto cursor = active_db->create_cursor();
+      cursor->find("active");
+      cursor->value("kept");
+      BOOST_REQUIRE(cursor->commit());
+    }
+    _ReplicationStaging<AspectMMap> second(storage);
+    second.open();
+    std::vector<std::string> names;
+    storage.list_dbs(names);
+    BOOST_CHECK(std::find(names.begin(), names.end(), orphan_name) != names.end());
+    BOOST_CHECK(std::find(names.begin(), names.end(), active._name) != names.end());
+    second.close();
+    {
+      auto cursor = active_db->create_cursor();
+      cursor->find("active");
+      BOOST_REQUIRE(cursor->is_valid());
+      BOOST_CHECK(cursor->value() == Slice("kept"));
+    }
+    active.close();
+  }
+  {
+    AspectMMap storage(path.c_str());
+    _ReplicationStaging<AspectMMap> active(storage);
+    active.open();
+    std::vector<std::string> names;
+    storage.list_dbs(names);
+    BOOST_CHECK(std::find(names.begin(), names.end(), orphan_name) == names.end());
+    BOOST_CHECK(std::find(names.begin(), names.end(), user_name) != names.end());
+    auto* user = storage.open(user_name);
+    auto cursor = user->create_cursor();
+    cursor->find("key");
+    BOOST_REQUIRE(cursor->is_valid());
+    BOOST_CHECK(cursor->value() == Slice("user"));
+    cursor.reset();
+    active.close();
+  }
+  std::filesystem::remove(path);
+  path += ".sanitize.lock";
+  std::filesystem::remove(path);
+}
+
+BOOST_AUTO_TEST_CASE(test_merge_transaction_vetoes_report_failure_and_retry) {
+  TempDir tmp("test_aspect_merge_transaction_vetoes");
+  using DB = AspectReplicationMMap::DB;
+  using Sender = ReplicationSenderFSM<DB>;
+  using Receiver = ReplicationReceiverFSM<DB>;
+
+  for (int mode = 0; mode < 4; ++mode) {
+    auto sender_path = tmp.path(("sender" + std::to_string(mode)).c_str());
+    auto receiver_path = tmp.path(("receiver" + std::to_string(mode)).c_str());
+    AspectReplicationMMap sender_storage(sender_path.c_str());
+    AspectReplicationMMap receiver_storage(receiver_path.c_str());
+    auto* sender_db = sender_storage.open("test");
+    auto* receiver_db = receiver_storage.open("test");
+    {
+      auto c = sender_db->create_cursor();
+      c->find("key");
+      c->value("value");
+      BOOST_REQUIRE(c->commit());
+    }
+
+    TestTransport st, rt;
+    st.set_peer(&rt);
+    rt.set_peer(&st);
+    TestEvents se, re;
+    Sender sender(sender_db);
+    Receiver receiver(receiver_db);
+    auto& context = receiver._cursor->_aspect_context;
+    context.reject_start_txn = mode == 0;
+    context.reject_commit = mode != 0;
+    context.reject_rollback = mode == 2;
+    context.throw_rollback = mode == 3;
+    receiver.begin(&rt, &re);
+    sender.begin(&st, &se);
+    run_protocol(sender, receiver, st, rt);
+
+    BOOST_REQUIRE(re.errored);
+    BOOST_CHECK(!re.completed);
+    BOOST_CHECK(re.error == ReplicationError::INTERNAL_ERROR);
+    BOOST_CHECK(se.errored);
+    BOOST_CHECK(!se.completed);
+    BOOST_CHECK(se.error == ReplicationError::INTERNAL_ERROR);
+    std::string expected_reason = mode == 0
+        ? "Replication merge transaction start rejected"
+        : "Replication merge transaction commit rejected";
+    if (mode == 2) expected_reason += "; replication merge rollback rejected";
+    if (mode == 3)
+      expected_reason += "; replication merge rollback failed: rollback failure";
+    BOOST_CHECK_EQUAL(re.reason, expected_reason);
+    BOOST_CHECK_EQUAL(receiver._cursor->is_transaction_active(), mode >= 2);
+    {
+      auto c = receiver_db->create_cursor();
+      c->find("key");
+      BOOST_CHECK(!c->is_valid());
+    }
+
+    if (mode >= 2) {
+      re = TestEvents{};
+      receiver.begin(&rt, &re);
+      BOOST_REQUIRE(re.errored);
+      BOOST_CHECK_EQUAL(re.reason, mode == 2
+                                       ? "Replication merge rollback rejected"
+                                       : "rollback failure");
+    }
+
+    context.reject_start_txn = false;
+    context.reject_commit = false;
+    context.reject_rollback = false;
+    context.throw_rollback = false;
+    se = TestEvents{};
+    re = TestEvents{};
+    receiver.begin(&rt, &re);
+    sender.begin(&st, &se);
+    run_protocol(sender, receiver, st, rt);
+    BOOST_REQUIRE(re.completed);
+    BOOST_CHECK(se.completed);
+    BOOST_CHECK(!re.errored);
+    auto c = receiver_db->create_cursor();
+    c->find("key");
+    BOOST_REQUIRE(c->is_valid());
+    BOOST_CHECK(c->value() == Slice("value"));
+  }
+}
+
+BOOST_AUTO_TEST_CASE(test_staged_commit_veto_reports_error) {
+  TempDir tmp("test_aspect_staged_commit_veto");
+  auto sender_path = tmp.path("sender.lvs");
+  auto receiver_path = tmp.path("receiver.lvs");
+  using DB = AspectReplicationMMap::DB;
+  using Sender = ReplicationSenderFSM<DB>;
+  using Receiver = ReplicationReceiverFSM<DB>;
+  AspectReplicationMMap sender_storage(sender_path.c_str());
+  AspectReplicationMMap receiver_storage(receiver_path.c_str());
+  auto* sender_db = sender_storage.open("test");
+  auto* receiver_db = receiver_storage.open("test");
+  {
+    auto c = sender_db->create_cursor();
+    const std::string value(120, 'v');
+    for (int i = 0; i < 80; ++i) {
+      std::string key = "key_" + std::to_string(i);
+      c->find(Slice(key));
+      c->value(Slice(value));
+    }
+    BOOST_REQUIRE(c->commit());
+  }
+
+  struct SenderTransport : TestTransport {
+    bool sent_complete = false;
+    void send(const uint8_t* data, size_t size) override {
+      const auto* hdr = parse_replication_msg(data, size, nullptr);
+      if (hdr && hdr->msg_type ==
+                     static_cast<uint8_t>(ReplicationMsgType::COMPLETE))
+        sent_complete = true;
+      TestTransport::send(data, size);
+    }
+  };
+  SenderTransport st;
+  TestTransport rt;
+  st.set_peer(&rt);
+  rt.set_peer(&st);
+  TestEvents se, re;
+  Sender sender(sender_db, 512);
+  Receiver receiver(receiver_db, ReplicationMergePolicy<DB>{}, 4096);
+  receiver._cursor->_aspect_context.reject_commit = true;
+  receiver.begin(&rt, &re);
+  sender.begin(&st, &se);
+  run_protocol(sender, receiver, st, rt, 1000);
+
+  BOOST_CHECK(st.sent_complete);
+  BOOST_REQUIRE(re.errored);
+  BOOST_CHECK(!re.completed);
+  BOOST_CHECK_EQUAL(re.reason, "Replication merge transaction commit rejected");
+  BOOST_CHECK(se.errored);
+  BOOST_CHECK(!receiver._cursor->is_transaction_active());
+  auto c = receiver_db->create_cursor();
+  c->first();
+  BOOST_CHECK(!c->is_valid());
+}
+
 BOOST_AUTO_TEST_CASE(test_may_merge_overwrite_rejects_locked) {
   TempDir tmp("test_aspect_merge_ow");
   auto sender_path = tmp.path("sender.lvs");
@@ -816,6 +1101,9 @@ BOOST_AUTO_TEST_CASE(test_may_merge_add_rejects_blocked) {
     auto c = sender_db->create_cursor();
     c->find(Slice("blocked_item"));
     c->value(Slice("should_not_arrive"));
+    const std::string big_value(DB::AREA_SIZE + 4096, 'b');
+    c->find(Slice("blocked_big_item"));
+    c->value(Slice(big_value));
     c->find(Slice("allowed_item"));
     c->value(Slice("should_arrive"));
     c->commit();
@@ -844,6 +1132,8 @@ BOOST_AUTO_TEST_CASE(test_may_merge_add_rejects_blocked) {
     auto c = receiver_db->create_cursor();
     c->find(Slice("blocked_item"));
     BOOST_CHECK(!c->is_valid());
+    c->find(Slice("blocked_big_item"));
+    BOOST_CHECK(!c->is_valid());
   }
 
   // "allowed_item" should exist
@@ -852,6 +1142,9 @@ BOOST_AUTO_TEST_CASE(test_may_merge_add_rejects_blocked) {
     c->find(Slice("allowed_item"));
     BOOST_CHECK(c->is_valid());
   }
+  std::vector<std::string> names;
+  receiver_storage.list_dbs(names);
+  BOOST_CHECK_EQUAL(names.size(), 1u);
 }
 
 BOOST_AUTO_TEST_CASE(test_may_merge_delete_rejects_pinned) {

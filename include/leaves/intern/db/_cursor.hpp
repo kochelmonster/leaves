@@ -735,7 +735,7 @@ struct _TransactionalCursor
         sizeof(BigValue) + Aspect::big_meta_size;
 
     uint16_t size_modified = BigMemory::template modify_size<LeafNode>(
-        this->rest_key.size(), size, BIG_INLINE_SIZE);
+        this->current_key.size() + this->rest_key.size(), size, BIG_INLINE_SIZE);
 
     void* result = Cursor::reserve(size_modified);
 

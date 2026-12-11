@@ -281,8 +281,10 @@ struct _WalDbMixin {
 // statically dispatch to overrides (e.g. _on_txn_freed) without virtual.
 template <typename Storage_,
           typename Transaction_ = _Transaction<typename Storage_::Traits>,
-          typename Header_ = _DBHeader<Storage_>, typename Self_ = void>
-struct _DB : public _WalDbMixin<_DB<Storage_, Transaction_, Header_, Self_>> {
+          typename Header_ = _DBHeader<Storage_>, typename Self_ = void,
+          typename Aspect_ = typename Storage_::Traits::Aspect>
+struct _DB
+    : public _WalDbMixin<_DB<Storage_, Transaction_, Header_, Self_, Aspect_>> {
   typedef Storage_ Storage;
   typedef Transaction_ Transaction;
   typedef Header_ Header;
@@ -296,18 +298,19 @@ struct _DB : public _WalDbMixin<_DB<Storage_, Transaction_, Header_, Self_>> {
   // CRTP self-type: derived class if provided, otherwise this class.
   using Self =
       std::conditional_t<std::is_void_v<Self_>,
-                         _DB<Storage_, Transaction_, Header_, Self_>, Self_>;
+                         _DB<Storage_, Transaction_, Header_, Self_, Aspect_>,
+                         Self_>;
 
-  typedef _DB<Storage_, Transaction_, Header_, Self_> DB;
+  typedef _DB<Storage_, Transaction_, Header_, Self_, Aspect_> DB;
 
   struct CursorTraits : public Storage::Traits {
-    typedef _DB<Storage_, Transaction_, Header_, Self_> DB;
+    typedef _DB<Storage_, Transaction_, Header_, Self_, Aspect_> DB;
     using tid_t = leaves::tid_t;
     using TrieNode = typename Storage::Traits::TrieNode;
     using LeafNode = typename Storage::Traits::LeafNode;
   };
 
-  using Aspect = typename Traits::Aspect;
+  using Aspect = Aspect_;
 
   static constexpr auto AREA_SIZE = Traits::AREA_SIZE;
   static constexpr auto& PAGE_SIZES = Traits::PAGE_SIZES;
