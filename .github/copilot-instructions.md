@@ -15,6 +15,7 @@
 - Storage backends must work with both in-process memory and mmap (shared memory)
 - Synchronization primitives in shared memory must use only hardware atomics (no kernel state)
 - the project is new you don't have to worry about backwards compatibility.
+- Do not add backward-compatibility code; compatibility with older versions is not required.
 
 ## Coding Conventions
 inside include/leaves/intern folder:
