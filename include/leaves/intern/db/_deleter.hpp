@@ -140,13 +140,19 @@ struct _Deleter {
       free_node(child);
     } else {
       leaf_ptr child = resolve<LeafNode>(child_remaining);
-      if (len + child->key_size > 255) {
-        // the compressed part is too big -> keep the parent
+      const size_t combined_key_size = size_t(len) + child->key_size;
+      const size_t combined_page_size =
+          sizeof(typename Traits::PageHeader) + LeafNode::HEADER_SIZE +
+          combined_key_size + child->vsize();
+      if (combined_key_size > 255 ||
+          combined_page_size >
+              Traits::PAGE_SIZES[Traits::PAGE_SIZES_COUNT - 1]) {
+        // The combined leaf is too large; retain the trie boundary.
         return reduce_array(parent, prefix);
       }
 
       memcpy(buffer + len, child->data, child->key_size);
-      len += child->key_size;
+      len = static_cast<uint8_t>(combined_key_size);
       parent.leaf() = alloc_node<leaf_ptr>(LeafNode::size(len, child->vsize()));
       parent.leaf()->key_size = len;
       parent.leaf()->value_size = child->value_size;

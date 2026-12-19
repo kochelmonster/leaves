@@ -722,8 +722,10 @@ struct _TransactionalCursor
     [[maybe_unused]] bool r = start_transaction();
     assert(r);
 
+    size_t key_size = this->rest_key.size();
     if (this->is_valid()) {
       const Transition& back = this->stack.back();
+      key_size = back.leaf()->key_size;
       if (back.leaf()->is_big()) {
         BigValue* bvalue = (BigValue*)back.leaf()->vdata();
         get_bigmemory().free(bvalue);
@@ -735,7 +737,7 @@ struct _TransactionalCursor
         sizeof(BigValue) + Aspect::big_meta_size;
 
     uint16_t size_modified = BigMemory::template modify_size<LeafNode>(
-        this->current_key.size() + this->rest_key.size(), size, BIG_INLINE_SIZE);
+        key_size, size, BIG_INLINE_SIZE);
 
     void* result = Cursor::reserve(size_modified);
 

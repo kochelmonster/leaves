@@ -63,12 +63,11 @@ struct _BigMemory {
       : _db(db), _free_cursor(db, &bigmem->root), _bigmem(bigmem) {}
 
   template <typename LeafNode>
-  static uint16_t modify_size(size_t key, uint64_t size,
+  static uint16_t modify_size(size_t key_size, uint64_t size,
                               size_t big_inline_size = sizeof(BigValue)) {
-    // Trie compaction can extend a leaf's suffix to the full key, up to 255.
-    key = (std::min)(key, size_t(255));
+    if (key_size > 255) key_size = (key_size - 1) % 255 + 1;
     const size_t overhead =
-        sizeof(typename Traits::PageHeader) + LeafNode::HEADER_SIZE + key;
+        sizeof(typename Traits::PageHeader) + LeafNode::HEADER_SIZE + key_size;
     if (overhead > MAX_PAGE_SIZE || size > MAX_PAGE_SIZE - overhead)
       return big_inline_size;
     return size;
