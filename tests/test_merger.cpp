@@ -24,7 +24,7 @@ using namespace leaves;
 typedef MapStorage Storage;
 typedef _DB<Storage::StorageImpl> InternalDB;
 typedef InternalDB::CursorTraits CursorTraits;
-typedef _TransactionalCursor<CursorTraits> InternalCursor;
+typedef _DefaultTransactionalCursor<CursorTraits> InternalCursor;
 
 // Version with dumper
 template <typename DBDst, typename DBSrc, typename MergePolicy>
@@ -32,7 +32,7 @@ void exec_merger(DBDst& dst_db, DBSrc& src_db, MergePolicy& handler,
                  const std::string& dump_filename = "") {
   using DstCursorTraits = typename DBDst::CursorTraits;
   using SrcCursorTraits = typename DBSrc::CursorTraits;
-  using DstCursor = _TransactionalCursor<DstCursorTraits>;
+  using DstCursor = _DefaultTransactionalCursor<DstCursorTraits>;
   using SrcCursor = _Cursor<SrcCursorTraits>;
 
   auto src_root = &src_db.txn()->root;

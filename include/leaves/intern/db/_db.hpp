@@ -319,7 +319,7 @@ struct _DB
   static constexpr uint16_t MAX_PAGE_SIZE = PAGE_SIZES[PAGE_SIZES_COUNT - 1];
   static constexpr uint64_t SIZE_BIT = uint64_t(1) << 63;
 
-  typedef _TransactionalCursor<CursorTraits> Cursor;
+  typedef _DefaultTransactionalCursor<CursorTraits> Cursor;
   typedef _MemManager<Traits> MemManager;
   typedef DB db_type;
   typedef std::shared_ptr<Cursor> cursor_ptr;

@@ -31,7 +31,7 @@ typedef MapStorage Storage;
 typedef _ReplicationDB<Storage::StorageImpl> InternalDB;
 typedef InternalDB::CursorTraits CursorTraits;
 typedef InternalDB::Traits Traits;
-typedef _TransactionalCursor<CursorTraits> InternalCursor;
+typedef _DefaultTransactionalCursor<CursorTraits> InternalCursor;
 
 // Hash trie types
 typedef HashTrieTraits<CursorTraits> HTraits;

@@ -547,8 +547,9 @@ struct _ReplicationDB
 // On remove(), records the deletion. Writing the key again clears its marker.
 
 template <typename Traits_>
-struct _ReplicationCursor : public _TransactionalCursor<Traits_> {
-  using Base = _TransactionalCursor<Traits_>;
+struct _ReplicationCursor
+    : public _TransactionalCursor<Traits_, _ReplicationCursor<Traits_>> {
+  using Base = _TransactionalCursor<Traits_, _ReplicationCursor<Traits_>>;
   using DB = typename Traits_::DB;
   using offset_e = typename Traits_::offset_e;
   using Transaction = typename DB::Transaction;
@@ -570,11 +571,6 @@ struct _ReplicationCursor : public _TransactionalCursor<Traits_> {
     auto del_cursor = get_deletion_cursor();
     del_cursor.find(this->key());
     if (del_cursor.is_valid()) del_cursor.remove();
-  }
-
-  void value(const Slice& value) {
-    Base::value(value);
-    _clear_deletion();
   }
 
   void* reserve(size_t size) {

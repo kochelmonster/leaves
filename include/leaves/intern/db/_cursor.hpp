@@ -16,11 +16,11 @@ Transactional cursor internals for traversing and mutating trie data.
 
 namespace leaves {
 
-template <typename Cursor_>
+template <typename Traits_, typename Cursor_>
 struct _Transition {
   typedef Cursor_ Cursor;
-  using Traits = typename Cursor::Traits;
-  typedef _Transition<Cursor> Transition;
+  using Traits = Traits_;
+  typedef _Transition<Traits_, Cursor> Transition;
   using TrieNode = typename Traits::TrieNode;
   using LeafNode = typename Traits::LeafNode;
   using page_ptr = typename Traits::ptr;
@@ -376,10 +376,10 @@ struct _Transition {
   }
 };
 
-template <typename Cursor>
+template <typename Cursor, typename Traits_>
 struct _Stack {
-  typedef _Stack<Cursor> Stack;
-  typedef _Transition<Cursor> Transition;
+  typedef _Stack<Cursor, Traits_> Stack;
+  typedef _Transition<Traits_, Cursor> Transition;
   typedef std::vector<Transition> stack_v;
 
   stack_v data;
@@ -416,7 +416,7 @@ template <typename Traits_, typename Derived>
 struct _CursorBase {
   typedef Traits_ Traits;
   typedef _CursorBase<Traits_, Derived> CursorBase;
-  typedef _Stack<Derived> Stack;
+  typedef _Stack<Derived, Traits_> Stack;
   typedef typename Traits::DB DB;
   using offset_e = typename Traits::offset_e;
   using page_ptr = typename Traits::ptr;
@@ -666,12 +666,13 @@ struct _WalAware {
 };
 
 // Full cursor with find, transactions, and modification operations
-template <typename Traits_>
+template <typename Traits_, typename Derived_>
 struct _TransactionalCursor
-    : public _ICursor<Traits_, _TransactionalCursor<Traits_>>,
-      public _WalAware<_TransactionalCursor<Traits_>> {
+    : public _ICursor<Traits_, Derived_>,
+      public _WalAware<Derived_> {
   typedef Traits_ Traits;
-  typedef _ICursor<Traits_, _TransactionalCursor<Traits_>> Cursor;
+  using Derived = Derived_;
+  typedef _ICursor<Traits_, Derived> Cursor;
   typedef _BigMemory<_Cursor<Traits_>> BigMemory;
   using DB = typename Traits::DB;
   using txn_ptr = typename DB::txn_ptr;
@@ -708,7 +709,8 @@ struct _TransactionalCursor
 
   void push(offset_e* ptr) {
     this->_db->prefetch(ptr, is_transaction_active() ? WRITE : READ);
-    this->stack.push(this, ptr, this->current_key.size());
+    this->stack.push(static_cast<Derived*>(this), ptr,
+                     this->current_key.size());
   }
 
   BigMemory& get_bigmemory() {
@@ -792,7 +794,8 @@ struct _TransactionalCursor
 
   void value(const Slice& value) {
     Slice transformed = _aspect().on_write(this->key(), value, _aspect_context);
-    void* space = reserve(transformed.size());
+    void* space =
+        static_cast<Derived*>(this)->reserve(transformed.size());
     this->_db->copy(space, transformed.data(), transformed.size());
     this->_wal_log_put(this->key(), value);
   }
@@ -943,6 +946,14 @@ struct _TransactionalCursor
   }
 };
 
-}  // namespace leaves
+template <typename Traits_>
+struct _DefaultTransactionalCursor
+    : public _TransactionalCursor<Traits_,
+                                  _DefaultTransactionalCursor<Traits_>> {
+  using Base =
+      _TransactionalCursor<Traits_, _DefaultTransactionalCursor<Traits_>>;
+  using Base::Base;
+};
 
+}  // namespace leaves
 #endif  // _LEAVES_ICURSOR_HPP
