@@ -1071,13 +1071,8 @@ struct _DB
         return false;
 
       // Trie node structural checks
-      if (node->prefix_len() > 255) return false;
+      if (!node->is_valid()) return false;
       int cnt = node->branch_count();
-      if (cnt < 1 || cnt > TrieNode::MAX_BRANCH_COUNT) return false;
-
-      // Verify internal layout consistency
-      if (node->branch_bits_start() != node->calc_branch_bits_start()) return false;
-      if (node->branch_offsets_start() != node->calc_branch_offsets_start()) return false;
 
       // Verify total node size fits within used page space
       if (node->size() > hdr->used) return false;
@@ -1086,8 +1081,6 @@ struct _DB
       offset_e* arr = node->branch_offsets();
       for (int i = 0; i < cnt; i++) {
         if (!arr[i]) return false;
-        NodeTypes t = arr[i].type();
-        if (t != TRIE && t != LEAF) return false;
         if (!_check_trie_health(arr[i])) return false;
       }
       return true;
@@ -1104,7 +1097,6 @@ struct _DB
         return false;
 
       // Leaf node structural checks
-      if (leaf->key_size > 255) return false;
       if (leaf->size() != hdr->used) return false;
 
       return true;

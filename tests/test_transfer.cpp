@@ -745,6 +745,64 @@ void test_sender_process_ack() {
   std::cout << "OK\n";
 }
 
+void test_sender_packs_multiple_subtries() {
+  std::cout << "test_sender_packs_multiple_subtries... ";
+
+  auto db_path = test_temp_dir / "packed_subtries.lvs";
+  auto storage = Storage::create(db_path.c_str());
+  assert(storage);
+
+  auto db = storage->open<Storage::ReplicationDB>("testdb");
+  auto cursor = db.cursor();
+  for (int group = 0; group < 24; ++group) {
+    for (int item = 0; item < 2; ++item) {
+      std::string key =
+          "group" + std::to_string(group) + "/branch" +
+          std::to_string(item) + "/leaf";
+      cursor.find(Slice(key));
+      cursor.value(Slice("value"));
+    }
+  }
+  cursor.commit();
+
+  auto* db_impl = db._internal();
+  auto txn = db_impl->acquire_hash_trie();
+  Sender sender(db_impl, txn);
+  sender.begin();
+
+  sender.fill_buffer();
+  RequestChildrenBuilder ack_builder;
+  ack_builder.begin(sender.session_id(), DbType::DB_MAIN);
+  Slice ack_data = ack_builder.finalize();
+  RequestChildrenHeader ack_hdr;
+  parse_request_children(ack_data, &ack_hdr);
+  auto ack_iter = request_children_iterator(ack_data, ack_hdr);
+  sender.process_ack(ack_iter);
+
+  assert(sender._pending.size() > 1);
+  sender.fill_buffer();
+  Slice batch = sender.finalize();
+  assert(!batch.empty());
+
+  size_t offset = 0;
+  size_t fragment_count = 0;
+  while (offset < batch.size()) {
+    Slice remaining(batch.data() + offset, batch.size() - offset);
+    Slice path;
+    const TransferTrieHeader* hdr =
+        TransferBuffer::parse_header(remaining, &path);
+    assert(hdr);
+    assert(hdr->total_size >= sizeof(TransferTrieHeader));
+    assert(hdr->total_size <= remaining.size());
+    ++fragment_count;
+    offset += (hdr->total_size + 7) & ~size_t(7);
+  }
+  assert(fragment_count > 1);
+
+  db_impl->release_hash_trie(txn);
+  std::cout << "OK\n";
+}
+
 // Test that relative offsets in the buffer work correctly
 // This verifies that children can be found by following relative offsets
 void test_relative_offsets() {
@@ -855,6 +913,7 @@ int main() {
   test_sender_multiple_keys();
   test_sender_buffer_overflow();
   test_sender_process_ack();
+  test_sender_packs_multiple_subtries();
   test_relative_offsets();
   test_transfer_trie_binary_compatibility_file_roundtrip();
   cleanup_temp_dir();

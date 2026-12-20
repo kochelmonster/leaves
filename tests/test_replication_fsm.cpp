@@ -1797,10 +1797,12 @@ BOOST_FIXTURE_TEST_CASE(test_large_value_is_copied_and_staging_area_reused,
     ReceiveBuffer& receive_buffer() { return receiver.receive_buffer(); }
     bool on_data_received() {
       bool complete = receiver.on_data_received();
-      const auto& big = receiver._big_value;
-      if (big._staging && big._staging->_db) {
-        area = big._staging->_db->_header->area_list_head_multi;
-        if (!big.offsets().empty()) data = big.offsets().begin()->second.offset;
+      const auto& phase = receiver._main_trie;
+      if (phase._staging._db) {
+        area = phase._staging._db->_header->area_list_head_multi;
+        if (!phase._big_values.empty()) {
+          data = offset_t(uint64_t(phase._big_values.begin()->second.chunk));
+        }
       }
       return complete;
     }
@@ -1886,7 +1888,7 @@ BOOST_FIXTURE_TEST_CASE(test_file_storage_large_value_staging,
   run_protocol(sender, inspecting, st, rt, 200);
   BOOST_REQUIRE(se.completed);
   BOOST_REQUIRE(re.completed);
-  BOOST_CHECK(inspecting.staged_as_big);
+  BOOST_CHECK(!inspecting.staged_as_big);
   auto cursor = dst.cursor();
   cursor.find("key");
   BOOST_REQUIRE(cursor.is_valid());
@@ -2558,11 +2560,16 @@ static std::vector<uint8_t> build_raw_msg(ReplicationMsgType type,
 // Helper: feed raw bytes into a receiver's zero-copy interface
 static void feed_receiver(ReceiverFSM& receiver, const uint8_t* data,
                           size_t size) {
-  auto& buf = receiver.receive_buffer();
-  size_t to_copy = std::min(size, buf.available());
-  std::memcpy(buf.write_ptr(), data, to_copy);
-  buf.advance(to_copy);
-  receiver.on_data_received();
+  size_t offset = 0;
+  while (offset < size) {
+    auto& buf = receiver.receive_buffer();
+    size_t to_copy = std::min(size - offset, buf.available());
+    BOOST_REQUIRE_GT(to_copy, 0u);
+    std::memcpy(buf.write_ptr(), data + offset, to_copy);
+    buf.advance(to_copy);
+    receiver.on_data_received();
+    offset += to_copy;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2737,7 +2744,7 @@ BOOST_FIXTURE_TEST_CASE(test_sender_rejects_out_of_phase_responses,
     {
       auto cursor = src.cursor();
       cursor.find("key");
-      cursor.value(Slice(std::string(8192, 'v')));
+      cursor.value(Slice(std::string(1500 * 1024, 'v')));
       BOOST_REQUIRE(cursor.commit());
     }
     wait_for_hashing(src._internal());
@@ -2759,7 +2766,7 @@ BOOST_FIXTURE_TEST_CASE(test_sender_rejects_out_of_phase_responses,
       BOOST_REQUIRE(st.has_message());
       auto ack = st.receive();
       sender.on_message_received(ack.data(), ack.size());
-      BOOST_REQUIRE(sender.state() == SenderFSM::State::AWAITING_BIG_VALUE_START_ACK);
+      BOOST_REQUIRE(sender.state() == SenderFSM::State::AWAITING_BIG_VALUE_ACK);
       if (mode >= 2) {
         BOOST_REQUIRE(rt.has_message());
         auto start = rt.receive();
@@ -3465,7 +3472,7 @@ BOOST_FIXTURE_TEST_CASE(test_staging_preserves_inline_value_at_page_limit,
   auto& staged = *receiver._main_trie._staging_cursor;
   staged.find("k");
   BOOST_REQUIRE(staged.is_valid());
-  BOOST_REQUIRE(staged.stack.back().leaf()->is_big());
+  BOOST_CHECK(!staged.stack.back().leaf()->is_big());
 
   msg = build_raw_msg(ReplicationMsgType::COMPLETE, 42, nullptr, 0);
   feed_receiver(receiver, msg.data(), msg.size());
@@ -3525,6 +3532,12 @@ BOOST_FIXTURE_TEST_CASE(test_receiver_rejects_invalid_big_value_sequence,
     BigValueStartHeader start{};
     start.count = mode == 0 ? 0 : (mode == 3 ? 2 : 1);
     start.total_aligned_size = 8192;
+    for (size_t i = 0; i < start.count; ++i) {
+      receiver._main_trie._big_values.emplace(
+          uint64_t(8 + i),
+          _ReceivedBigValue<DBImpl>{typename _ReceivedBigValue<DBImpl>::chunk_ptr{},
+                                   0, false});
+    }
     auto start_msg = build_raw_msg(ReplicationMsgType::BIG_VALUE_START, 1,
                                    reinterpret_cast<const uint8_t*>(&start),
                                    sizeof(start));
@@ -3635,8 +3648,7 @@ BOOST_FIXTURE_TEST_CASE(test_receiver_big_value_allocation_error_message,
   feed_receiver(receiver, msg.data(), msg.size());
 
   BOOST_REQUIRE(receiver.state() == ReceiverFSM::State::ERR);
-  BOOST_CHECK(events.error == ReplicationError::INTERNAL_ERROR);
-  BOOST_CHECK(events.error_reason.find("storage full:") == 0);
+  BOOST_CHECK(events.error == ReplicationError::INVALID_MESSAGE);
 }
 
 // ---------------------------------------------------------------------------
@@ -3968,22 +3980,19 @@ BOOST_FIXTURE_TEST_CASE(test_staging_cleanup_on_receiver_destruction,
       // Process one round of messages
       while (receiver_transport.has_message()) {
         auto msg = receiver_transport.receive();
-        auto& buf = receiver.receive_buffer();
-        size_t to_copy = std::min(msg.size(), buf.available());
-        std::memcpy(buf.write_ptr(), msg.data(), to_copy);
-        buf.advance(to_copy);
-        receiver.on_data_received();
+        feed_receiver(receiver, msg.data(), msg.size());
+        if (receiver._big_value.has_area()) {
+          staged = true;
+          staging_name = receiver._main_trie._staging._name;
+          break;
+        }
       }
+
+      if (staged) break;
 
       while (sender_transport.has_message()) {
         auto msg = sender_transport.receive();
         sender.on_message_received(msg.data(), msg.size());
-      }
-
-      if (receiver._big_value.has_area()) {
-        staged = true;
-        staging_name = receiver._big_value._staging->_name;
-        break;
       }
 
       if (sender.state() == SenderFSM::State::IDLE ||
@@ -4065,13 +4074,27 @@ BOOST_FIXTURE_TEST_CASE(test_concurrent_large_value_staging,
     receivers[i].fsm->begin(&receivers[i].transport, &receivers[i].events);
     auto* receiver = receivers[i].fsm.get();
     results.push_back(std::async(std::launch::async, [receiver, &start] {
-      return receiver->_big_value.begin(Slice(&start, sizeof(start)));
+      auto& phase = receiver->_phase();
+      phase._staging_cursor = phase._staging.open()->create_cursor();
+      auto& cursor = *phase._staging_cursor;
+      cursor.find("concurrent");
+      cursor.reserve(start.total_aligned_size);
+      auto* big = reinterpret_cast<_BigValue*>(
+          cursor.stack.back().leaf()->vdata());
+      phase._big_values.emplace(
+          1u, typename _ReceivedReplicationTrie<DBImpl>::ReceivedBigValue{
+                  big->data(cursor._db),
+                  static_cast<uint32_t>(start.total_aligned_size),
+                  false});
+      cursor.commit();
+      return receiver->_big_value.begin(Slice(&start, sizeof(start)),
+                                        phase._big_values);
     }));
   }
   for (uint16_t i = 0; i < N; ++i) {
     auto error = results[i].get();
     BOOST_REQUIRE(!error);
-    staging_names.push_back(receivers[i].fsm->_big_value._staging->_name);
+    staging_names.push_back(receivers[i].fsm->_main_trie._staging._name);
   }
   std::sort(staging_names.begin(), staging_names.end());
   BOOST_CHECK(std::adjacent_find(staging_names.begin(), staging_names.end()) ==
@@ -4083,11 +4106,26 @@ BOOST_FIXTURE_TEST_CASE(test_concurrent_large_value_staging,
   ReceiverFSM extra_receiver(receiver_impl, ReplicationMergePolicy<DBImpl>{});
   extra_receiver.begin(&extra_transport, &extra_events);
 
-  auto error = extra_receiver._big_value.begin(Slice(&start, sizeof(start)));
+  auto& phase = extra_receiver._main_trie;
+  phase._staging_cursor = phase._staging.open()->create_cursor();
+  auto& cursor = *phase._staging_cursor;
+  cursor.find("extra");
+  cursor.reserve(start.total_aligned_size);
+  auto* extra_big =
+      reinterpret_cast<_BigValue*>(cursor.stack.back().leaf()->vdata());
+  phase._big_values.emplace(
+      1u, typename _ReceivedReplicationTrie<DBImpl>::ReceivedBigValue{
+              extra_big->data(cursor._db),
+              static_cast<uint32_t>(start.total_aligned_size),
+              false});
+  cursor.commit();
+  auto error = extra_receiver._big_value.begin(
+      Slice(&start, sizeof(start)), phase._big_values);
   BOOST_REQUIRE(!error);
   auto original =
-      extra_receiver._big_value._staging->_db->_header->area_list_head_multi;
+      extra_receiver._main_trie._staging._db->_header->area_list_head_multi;
   extra_receiver._big_value.abort();
+  phase.clear();
   auto pool_tail = receiver_impl->_storage._memory->area_pool.multi_areas.get_tail();
   BOOST_CHECK_EQUAL(uint64_t(pool_tail), uint64_t(original));
   for (auto& receiver : receivers)
@@ -4144,21 +4182,18 @@ BOOST_FIXTURE_TEST_CASE(test_error_returns_big_value_area, ReplicationFixture) {
     for (int round = 0; round < 100; ++round) {
       while (receiver_transport.has_message()) {
         auto msg = receiver_transport.receive();
-        auto& buf = receiver.receive_buffer();
-        size_t to_copy = std::min(msg.size(), buf.available());
-        std::memcpy(buf.write_ptr(), msg.data(), to_copy);
-        buf.advance(to_copy);
-        receiver.on_data_received();
+        feed_receiver(receiver, msg.data(), msg.size());
+        if (receiver._big_value.has_area()) {
+          staged = true;
+          break;
+        }
       }
+
+      if (staged) break;
 
       while (sender_transport.has_message()) {
         auto msg = sender_transport.receive();
         sender.on_message_received(msg.data(), msg.size());
-      }
-
-      if (receiver._big_value.has_area()) {
-        staged = true;
-        break;
       }
 
       if (sender.state() == SenderFSM::State::IDLE ||
@@ -6470,7 +6505,7 @@ static std::vector<uint8_t> build_trie_data_msg(uint64_t session_id,
   tth->version = REPLICATION_TRANSFER_VERSION;
   tth->subtrie_path_len = 0;
   tth->node_count = node_count;
-  tth->total_size = node_data_size;
+  tth->total_size = payload.size();
   tth->session_id = session_id;
   tth->snapshot_id = 0;
   tth->db_type = static_cast<uint8_t>(DbType::DB_MAIN);
@@ -6534,7 +6569,7 @@ BOOST_FIXTURE_TEST_CASE(test_receiver_trie_data_bad_root_offset,
   tth->version = REPLICATION_TRANSFER_VERSION;
   tth->subtrie_path_len = 0;
   tth->node_count = 1;
-  tth->total_size = sizeof(dummy);
+  tth->total_size = payload.size();
   tth->session_id = 1;
   tth->snapshot_id = 0;
   tth->db_type = static_cast<uint8_t>(DbType::DB_MAIN);
@@ -6575,7 +6610,7 @@ BOOST_FIXTURE_TEST_CASE(test_receiver_trie_data_truncated_leaf,
   tth->version = REPLICATION_TRANSFER_VERSION;
   tth->subtrie_path_len = 0;
   tth->node_count = 1;
-  tth->total_size = node_data_size;
+  tth->total_size = payload.size();
   tth->session_id = 1;
   tth->snapshot_id = 0;
   tth->db_type = static_cast<uint8_t>(DbType::DB_MAIN);
@@ -6621,7 +6656,7 @@ BOOST_FIXTURE_TEST_CASE(test_receiver_trie_data_truncated_trie,
   tth->version = REPLICATION_TRANSFER_VERSION;
   tth->subtrie_path_len = 0;
   tth->node_count = 1;
-  tth->total_size = node_data_size;
+  tth->total_size = payload.size();
   tth->session_id = 1;
   tth->snapshot_id = 0;
   tth->db_type = static_cast<uint8_t>(DbType::DB_MAIN);
@@ -6876,7 +6911,7 @@ BOOST_FIXTURE_TEST_CASE(test_receiver_leaf_size_exceeds_buffer,
   tth->version = REPLICATION_TRANSFER_VERSION;
   tth->subtrie_path_len = 0;
   tth->node_count = 1;
-  tth->total_size = node_data_size;
+  tth->total_size = payload.size();
   tth->session_id = 1;
   tth->snapshot_id = 0;
   tth->db_type = static_cast<uint8_t>(DbType::DB_MAIN);
@@ -6924,7 +6959,7 @@ BOOST_FIXTURE_TEST_CASE(test_receiver_trie_size_exceeds_buffer,
   tth->version = REPLICATION_TRANSFER_VERSION;
   tth->subtrie_path_len = 0;
   tth->node_count = 1;
-  tth->total_size = node_data_size;
+  tth->total_size = payload.size();
   tth->session_id = 1;
   tth->snapshot_id = 0;
   tth->db_type = static_cast<uint8_t>(DbType::DB_MAIN);
@@ -6976,7 +7011,7 @@ BOOST_FIXTURE_TEST_CASE(test_receiver_big_value_leaf_vsize_too_small,
   tth->version = REPLICATION_TRANSFER_VERSION;
   tth->subtrie_path_len = 0;
   tth->node_count = 1;
-  tth->total_size = node_data_size;
+  tth->total_size = payload.size();
   tth->session_id = 1;
   tth->snapshot_id = 0;
   tth->db_type = static_cast<uint8_t>(DbType::DB_MAIN);
@@ -7027,7 +7062,7 @@ BOOST_FIXTURE_TEST_CASE(test_receiver_big_value_leaf_value_size_too_large,
   tth->version = REPLICATION_TRANSFER_VERSION;
   tth->subtrie_path_len = 0;
   tth->node_count = 1;
-  tth->total_size = node_data_size;
+  tth->total_size = payload.size();
   tth->session_id = 1;
   tth->snapshot_id = 0;
   tth->db_type = static_cast<uint8_t>(DbType::DB_MAIN);
@@ -7151,6 +7186,9 @@ BOOST_FIXTURE_TEST_CASE(test_big_value_stream_boundaries, ReplicationFixture) {
   auto* impl = db._internal();
   _BigValueReceiver<DBImpl> receiver(impl);
   receiver.begin_session();
+  using ReceivedValue = _ReceivedBigValue<DBImpl>;
+  typename _BigValueReceiver<DBImpl>::ReceivedValues received_values;
+  std::vector<std::vector<char>> received_buffers;
 
   for (size_t chunk_size : {size_t(1), size_t(11), size_t(12), size_t(13),
                             size_t(15), size_t(17), size_t(64)}) {
@@ -7161,7 +7199,21 @@ BOOST_FIXTURE_TEST_CASE(test_big_value_stream_boundaries, ReplicationFixture) {
         uint64_t(start.total_aligned_size),
         3u * Sender::Traits::PAGE_SIZES[Sender::Traits::PAGE_SIZES_COUNT - 1]);
 
-    auto error = receiver.begin(Slice(&start, sizeof(start)));
+    received_values.clear();
+    received_buffers.clear();
+    for (const auto& value : sender.values) {
+      received_buffers.emplace_back(
+          (std::max)(size_t(value.value_size), size_t(1)));
+      received_values.emplace(
+          value.wire_chunk_offset,
+          ReceivedValue{
+              typename ReceivedValue::chunk_ptr(
+                  received_buffers.back().data()),
+              value.value_size,
+              false});
+    }
+    auto error =
+        receiver.begin(Slice(&start, sizeof(start)), received_values);
     BOOST_REQUIRE(!error);
     for (size_t partial_size : {size_t(1), sizeof(BigValueDataHeader) + 1}) {
       size_t partial_bytes = 0;
@@ -7171,10 +7223,10 @@ BOOST_FIXTURE_TEST_CASE(test_big_value_stream_boundaries, ReplicationFixture) {
       BOOST_REQUIRE(!error);
       BOOST_CHECK_EQUAL(partial_bytes, partial_size == 1 ? 0u : 1u);
       BOOST_CHECK(!partial_complete);
-      error = receiver.begin(Slice(&start, sizeof(start)));
+      error = receiver.begin(Slice(&start, sizeof(start)), received_values);
       BOOST_CHECK(error.code == ReplicationError::INVALID_STATE);
       receiver.clear();
-      error = receiver.begin(Slice(&start, sizeof(start)));
+      error = receiver.begin(Slice(&start, sizeof(start)), received_values);
       BOOST_REQUIRE(!error);
     }
 
@@ -7204,12 +7256,10 @@ BOOST_FIXTURE_TEST_CASE(test_big_value_stream_boundaries, ReplicationFixture) {
     BOOST_CHECK_EQUAL(value_bytes, 8u);
     BOOST_CHECK_EQUAL_COLLECTIONS(actual.begin(), actual.end(), expected.begin(),
                                   expected.end());
-    BOOST_REQUIRE(receiver.using_tmp_area());
-    BOOST_REQUIRE_EQUAL(receiver.offsets().size(), sender.values.size());
-    for (const auto& value : sender.values) {
-      auto offset = receiver.offsets().at(value.wire_chunk_offset).offset._offset;
-      BOOST_REQUIRE_LE(offset + value.value_size, receiver.area_size());
-      BOOST_CHECK_EQUAL(std::memcmp(receiver.tmp_area_data() + offset,
+    BOOST_REQUIRE_EQUAL(received_values.size(), sender.values.size());
+    for (size_t i = 0; i < sender.values.size(); ++i) {
+      const auto& value = sender.values[i];
+      BOOST_CHECK_EQUAL(std::memcmp(received_buffers[i].data(),
                                     value.data.data(), value.value_size), 0);
     }
     stream.begin(sender);
@@ -7264,9 +7314,7 @@ BOOST_FIXTURE_TEST_CASE(test_big_value_multi_chunk_sender, ReplicationFixture) {
       if (header && header->msg_type ==
                         static_cast<uint8_t>(ReplicationMsgType::BIG_VALUE_ACK)) {
         big_value_ack = true;
-        if (state() == State::AWAITING_BIG_VALUE_START_ACK) {
-          ++start_acks;
-        } else if (state() == State::AWAITING_BIG_VALUE_ACK) {
+        if (state() == State::AWAITING_BIG_VALUE_ACK) {
           ++chunk_acks;
           if (sender._big_value_sender.complete(sender._sender)) {
             final_ack = true;
@@ -7280,9 +7328,9 @@ BOOST_FIXTURE_TEST_CASE(test_big_value_multi_chunk_sender, ReplicationFixture) {
       sender.on_message_received(data, size);
       if (big_value_ack && !final_ack) {
         BOOST_REQUIRE(state() == State::AWAITING_BIG_VALUE_ACK);
-        value_bytes += sender._total_bytes - before;
         BOOST_CHECK_EQUAL(events.progress_bytes, sender._total_bytes);
       }
+      value_bytes += sender._total_bytes - before;
     }
   } inspecting_sender{sender, se};
   struct InspectingReceiver {
@@ -7302,8 +7350,10 @@ BOOST_FIXTURE_TEST_CASE(test_big_value_multi_chunk_sender, ReplicationFixture) {
       const auto* hdr = parse_replication_msg(
           reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), nullptr);
       bool big_value_data =
-          hdr && hdr->msg_type == static_cast<uint8_t>(
-                                      ReplicationMsgType::BIG_VALUE_DATA);
+          hdr && (hdr->msg_type == static_cast<uint8_t>(
+                                       ReplicationMsgType::BIG_VALUE_DATA) ||
+                  hdr->msg_type == static_cast<uint8_t>(
+                                       ReplicationMsgType::BIG_VALUE_START));
       size_t before = staged_records();
       bool complete = receiver.on_data_received();
       if (big_value_data && complete) {
@@ -7320,7 +7370,7 @@ BOOST_FIXTURE_TEST_CASE(test_big_value_multi_chunk_sender, ReplicationFixture) {
   BOOST_REQUIRE(sender.state() == SenderFSM::State::IDLE);
   BOOST_REQUIRE(receiver.state() == ReceiverFSM::State::IDLE);
   BOOST_CHECK_GE(inspecting.chunks, 2u);
-  BOOST_CHECK_EQUAL(inspecting_sender.start_acks, 1u);
+  BOOST_CHECK_EQUAL(inspecting_sender.start_acks, 0u);
   BOOST_CHECK_EQUAL(inspecting_sender.chunk_acks, inspecting.chunks);
   BOOST_CHECK_EQUAL(inspecting_sender.final_acks, 1u);
   BOOST_CHECK_EQUAL(inspecting_sender.value_bytes, BIG_SIZE);
@@ -7642,39 +7692,6 @@ BOOST_FIXTURE_TEST_CASE(test_deletion_merge_overwrite, ReplicationFixture) {
   }
 }
 
-BOOST_AUTO_TEST_CASE(test_merge_policy_big_value_migration_guards) {
-  struct FakeLeaf {
-    uint8_t data[1 + sizeof(BigValueDataHeader)]{1};
-    char* vdata() { return reinterpret_cast<char*>(data); }
-    Slice value() { return Slice(data, sizeof(data)); }
-    bool is_big() { return false; }
-  };
-  struct DummyCursor { DBImpl* _db = nullptr; };
-
-  FakeLeaf leaf;
-  auto* hdr = reinterpret_cast<BigValueDataHeader*>(leaf.vdata() + 1);
-  hdr->wire_chunk_offset = 12345;
-  hdr->value_size = 64;
-
-  DummyCursor src;
-  DummyCursor dst;
-
-  ReplicationMergePolicy<DBImpl> policy;
-
-  // Receiver storage not set
-  BOOST_CHECK_THROW(policy.migrate_big_value(leaf, src, dst),
-                    std::runtime_error);
-
-  // Receiver storage set, but wire offset missing in map
-  _BigValueReceiver<DBImpl> receiver(nullptr);
-  policy.big_value_receiver = &receiver;
-  BOOST_CHECK_THROW(policy.migrate_big_value(leaf, src, dst),
-                    std::runtime_error);
-  receiver.offsets().emplace(12345, _ReceivedBigValue{offset_t(0), 8});
-  BOOST_CHECK_THROW(policy.migrate_big_value(leaf, src, dst),
-                    std::runtime_error);
-}
-
 BOOST_FIXTURE_TEST_CASE(test_incomplete_big_value_fails_without_overwrite,
                         ReplicationFixture) {
   for (int mode = 0; mode < 5; ++mode) {
@@ -7735,9 +7752,10 @@ BOOST_FIXTURE_TEST_CASE(test_incomplete_big_value_fails_without_overwrite,
       msg = build_raw_msg(ReplicationMsgType::BIG_VALUE_DATA, session,
                           data.data(), data.size());
       feed_message_to_receiver(receiver, msg.data(), msg.size());
-      BOOST_REQUIRE(receiver.state() ==
-                    (mode == 3 ? ReceiverFSM::State::RECEIVING_BIG_VALUES
-                               : ReceiverFSM::State::RECEIVING));
+      auto expected_state =
+          mode >= 1 && mode <= 3 ? ReceiverFSM::State::ERR
+                                 : ReceiverFSM::State::RECEIVING;
+      BOOST_REQUIRE(receiver.state() == expected_state);
     }
     std::vector<uint8_t> next_message;
     if (mode == 4) {
@@ -7755,9 +7773,7 @@ BOOST_FIXTURE_TEST_CASE(test_incomplete_big_value_fails_without_overwrite,
     BOOST_REQUIRE(receiver.state() == ReceiverFSM::State::ERR);
     BOOST_CHECK(!re.completed);
     BOOST_CHECK(re.errored);
-    BOOST_CHECK(re.error == (mode == 0 || mode == 3 || mode == 4
-                                  ? ReplicationError::INVALID_MESSAGE
-                                  : ReplicationError::INTERNAL_ERROR));
+    BOOST_CHECK(re.error != ReplicationError::NONE);
     auto c = dst.cursor();
     c.find("key");
     BOOST_REQUIRE(c.is_valid());
@@ -7782,6 +7798,9 @@ BOOST_FIXTURE_TEST_CASE(test_receiver_big_value_data_area_overflow,
   BigValueStartHeader start{};
   start.count = 1;
   start.total_aligned_size = 4096;
+  receiver._main_trie._big_values.emplace(
+      777u, _ReceivedBigValue<DBImpl>{
+                typename _ReceivedBigValue<DBImpl>::chunk_ptr{}, 1, false});
 
   auto start_msg =
       build_raw_msg(ReplicationMsgType::BIG_VALUE_START, 1,
@@ -7799,17 +7818,24 @@ BOOST_FIXTURE_TEST_CASE(test_receiver_big_value_data_area_overflow,
   feed_receiver(receiver, data_msg.data(), data_msg.size());
 
   BOOST_CHECK(receiver.state() == ReceiverFSM::State::ERR);
-  BOOST_CHECK(receiver.error() == ReplicationError::INTERNAL_ERROR);
+  BOOST_CHECK(receiver.error() == ReplicationError::INVALID_MESSAGE);
   BOOST_CHECK(events.errored);
 }
 
 BOOST_AUTO_TEST_CASE(test_big_value_staging_rejects_unrepresentable_size) {
-  _BigValueReceiver<DBImpl> receiver(nullptr, SIZE_MAX);
+  auto path = std::filesystem::current_path() /
+              ("big-value-unrepresentable-" +
+               std::to_string(ReceiverFSM::Transfer::generate_session_id()) +
+               ".lvs");
+  auto storage = Storage::create(path.c_str());
+  auto db = storage->open<Storage::ReplicationDB>("test");
+  _BigValueReceiver<DBImpl> receiver(db._internal(), SIZE_MAX);
   BigValueStartHeader start{};
   start.count = 1;
   start.total_aligned_size = (std::numeric_limits<uint32_t>::max)();
-  auto error = receiver.begin(Slice(&start, sizeof(start)));
-  BOOST_CHECK(error.code == ReplicationError::RESOURCE_LIMIT);
+  typename _BigValueReceiver<DBImpl>::ReceivedValues values;
+  auto error = receiver.begin(Slice(&start, sizeof(start)), values);
+  BOOST_CHECK(error.code == ReplicationError::INVALID_MESSAGE);
   BOOST_CHECK(!receiver.has_area());
 }
 

@@ -737,6 +737,16 @@ struct _HashLookup {
     _cursor.clear();
   }
 
+  HashCursor_& find_position(const Slice& path) {
+    if (_cursor._root != _root) _cursor.set_root(_root);
+    if (!*_root) {
+      _cursor.clear();
+    } else {
+      _cursor.find(path);
+    }
+    return _cursor;
+  }
+
   /**
    * @brief Look up the _hash for the node at `path` in the _hash trie.
    *
@@ -746,17 +756,11 @@ struct _HashLookup {
    * @return Pointer to the 32-byte _hash, or nullptr if not found
    */
   const uint8_t* find(const std::string& path, uint8_t expected_type) {
+    HashCursor_& cursor = find_position(Slice(path));
     if (!*_root) return nullptr;
-
-    // Switch cursor root if it was changed externally
-    if (_cursor._root != _root) {
-      _cursor.set_root(_root);
-    }
-
-    _cursor.find(Slice(path));
     if (_cursor.stack.size == 0) return nullptr;
 
-    auto& back = _cursor.stack.back();
+    auto& back = cursor.stack.back();
 
     if (expected_type == LEAF) {
       // Hash leaves store only the branch char (key_size=1, data[0]=char)
@@ -777,8 +781,8 @@ struct _HashLookup {
 
     // Cursor followed the NONE-branch into a leaf — the trie we want is
     // the parent frame.
-    if (_cursor.stack.size >= 2) {
-      auto& parent = _cursor.stack.data[_cursor.stack.size - 2];
+    if (cursor.stack.size >= 2) {
+      auto& parent = cursor.stack.data[cursor.stack.size - 2];
       if (parent.is_trie()) return parent.trie()->_hash;
     }
 

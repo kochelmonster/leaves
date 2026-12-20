@@ -160,6 +160,11 @@ struct ReplicationMsgBuilder {
 
   void append_payload(Slice s) { append_payload((uint8_t*)s.data(), s.size()); }
 
+  void finalize_payload() {
+    auto* hdr = reinterpret_cast<ReplicationMsgHeader*>(_buffer.data());
+    hdr->payload_size = _buffer.size() - sizeof(ReplicationMsgHeader);
+  }
+
   Slice finalize() { return Slice(_buffer.data(), _buffer.size()); }
   const uint8_t* data() const { return _buffer.data(); }
   size_t size() const { return _buffer.size(); }
@@ -204,7 +209,6 @@ struct ReplicationSenderFSM {
     IDLE,                          // Not started
     SENDING,                       // Sending trie data
     AWAITING_RESPONSE,             // Waiting for SUBTRIE_ACK
-    AWAITING_BIG_VALUE_START_ACK,  // Waiting for BIG_VALUE_ACK after START
     SENDING_BIG_VALUES,            // Sending big value data
     AWAITING_BIG_VALUE_ACK,        // Waiting for BIG_VALUE_ACK
     AWAITING_COMPLETE,             // Waiting for receiver's commit acknowledgment
@@ -311,7 +315,6 @@ struct ReplicationSenderFSM {
 
     switch (_state) {
       case State::AWAITING_RESPONSE:
-      case State::AWAITING_BIG_VALUE_START_ACK:
       case State::AWAITING_BIG_VALUE_ACK:
       case State::AWAITING_COMPLETE:
         _handle_response(msg_type, payload);
@@ -353,7 +356,6 @@ struct ReplicationSenderFSM {
         (msg_type == ReplicationMsgType::SUBTRIE_ACK &&
          _state != State::AWAITING_RESPONSE) ||
         (msg_type == ReplicationMsgType::BIG_VALUE_ACK &&
-         _state != State::AWAITING_BIG_VALUE_START_ACK &&
          _state != State::AWAITING_BIG_VALUE_ACK)) {
       _transition_to_error(ReplicationError::INVALID_STATE,
                            "Unexpected response for replication state");
@@ -443,9 +445,8 @@ struct ReplicationSenderFSM {
   }
 
   void _send_next_buffer() {
-    // With the new strategy, each fill_buffer() produces exactly one complete
-    // subtrie The subtrie_path in the header identifies where it connects to
-    // the parent
+    // fill_buffer() fills one message with bounded transfer fragments. Each
+    // fragment's header identifies where that root attaches in the trie.
     size_t node_count;
     try {
       node_count = _sender.fill_buffer();
@@ -476,7 +477,7 @@ struct ReplicationSenderFSM {
     _state = State::AWAITING_RESPONSE;
   }
 
-  // Send BIG_VALUE_START message with total count and aligned size
+  // Send BIG_VALUE_START with the stream metadata and first chunk.
   void _send_big_value_start() {
     const auto& big_values = _sender.pending_big_values();
     if (big_values.empty()) {  // LCOV_EXCL_LINE
@@ -495,9 +496,14 @@ struct ReplicationSenderFSM {
     // Send BIG_VALUE_START message
     _msg_builder.begin(ReplicationMsgType::BIG_VALUE_START, _session_id);
     _msg_builder.append_payload((const uint8_t*)&hdr, sizeof(hdr));
+    _total_bytes += _big_value_sender.append_chunk(
+        _sender, _msg_builder, BIG_VALUE_CHUNK_SIZE);
     _transport->send(_msg_builder.data(), _msg_builder.size());
 
-    _state = State::AWAITING_BIG_VALUE_START_ACK;
+    if (_events) {
+      _events->on_progress(_session_id, _total_bytes, _total_nodes);
+    }
+    _state = State::AWAITING_BIG_VALUE_ACK;
   }
 
   // Handle BIG_VALUE_ACK - either continue sending or complete
@@ -568,17 +574,15 @@ struct ReplicationSenderFSM {
   // Check if deletion trie needs to be sent; if so, start sending it.
   // Returns true if deletion phase was started.
   bool _start_deletion_phase() {
-    if constexpr (requires { _txn->deletion_root; }) {
-      if (_txn->deletion_root) {
-        LEAVES_INTERNAL_LOG(LEAVES_LOG_DEBUG,
-                            "Sender starting deletion phase: session_id=%llu\n",
-                            (unsigned long long)_session_id);
-        _db_type = DbType::DB_DELETION;
-        _sender.begin(_db_type, Slice(_prefix));
-        _state = State::SENDING;
-        _send_next_buffer();
-        return true;
-      }
+    if (_txn->deletion_root) {
+      LEAVES_INTERNAL_LOG(LEAVES_LOG_DEBUG,
+                          "Sender starting deletion phase: session_id=%llu\n",
+                          (unsigned long long)_session_id);
+      _db_type = DbType::DB_DELETION;
+      _sender.begin(_db_type, Slice(_prefix));
+      _state = State::SENDING;
+      _send_next_buffer();
+      return true;
     }
     return false;
   }
@@ -620,8 +624,6 @@ struct ReplicationMergePolicy : public StandardMergePolicy {
   using Aspect = typename DstDB::Aspect;
   using CursorContext = typename Aspect::CursorContext;
 
-  const _BigValueReceiver<DstDB>* big_value_receiver = nullptr;
-  typename DstDB::Traits::template Pointer<_BigValueChunk> _staged_value_owner;
 
   // Internal cursor pointing at main trie root — set during deletion phase
   // merge so that may_add_leaf can delete keys from main when merging new
@@ -689,62 +691,6 @@ struct ReplicationMergePolicy : public StandardMergePolicy {
     return true;
   }
 
-  template <typename LeafNode, typename SrcCursor>
-  MigratedValue source_value(LeafNode& leaf, SrcCursor& src_cursor) {
-    Slice value = leaf.value();
-    if (leaf.is_big()) {
-      auto* big = reinterpret_cast<_BigValue*>(leaf.vdata());
-      _staged_value_owner = big->data(src_cursor._db);
-      value = Slice(static_cast<char*>(_staged_value_owner), big->value_size);
-    } else {
-      _staged_value_owner = nullptr;
-    }
-    if (value.empty() || (value.data()[0] != 0 && value.data()[0] != 1))
-      throw std::runtime_error("Invalid staged replication value");
-    bool is_big = value.data()[0] == 1;
-    return {Slice(value.data() + 1, value.size() - 1), is_big};
-  }
-
-  // Copy a received wire-format big value into destination storage.
-  template <typename LeafNode, typename SrcCursor, typename DstCursor>
-  MigratedValue migrate_big_value(LeafNode& leaf, SrcCursor& src_cursor,
-                                  DstCursor& dst_cursor) {
-    if (!big_value_receiver) {
-      throw std::runtime_error("Big value storage is unavailable");
-    }
-
-    auto value = source_value(leaf, src_cursor);
-    if (!value.is_big || value.data.size() < sizeof(BigValueDataHeader))
-      throw std::runtime_error("Invalid staged big value");
-    const auto* bv =
-        reinterpret_cast<const BigValueDataHeader*>(value.data.data());
-    uint64_t wire_offset = bv->wire_chunk_offset;
-    uint32_t value_size = bv->value_size;
-
-    const auto& offsets = big_value_receiver->offsets();
-    auto it = offsets.find(wire_offset);
-    if (it == offsets.end()) {
-      throw std::runtime_error("Received big value is missing");
-    }
-    if (it->second.size != value_size)
-      throw std::runtime_error("Received big value size does not match leaf");
-
-    if constexpr (requires(DstCursor& c) {
-                    c.get_bigmemory();
-                    c._db;
-                  }) {
-      const char* src_data = big_value_receiver->data(it->second);
-      dst_cursor.get_bigmemory().alloc(value_size, &_big_value_storage);
-      offset_t dst_offset(_big_value_storage.chunk_offset);
-      auto dst_data =
-          dst_cursor._db->template resolve<ChunkData>(&dst_offset, WRITE);
-      dst_cursor._db->copy((char*)dst_data, src_data, value_size);
-    } else {
-      throw std::runtime_error("Destination cannot store big values");
-    }
-
-    return {Slice((uint8_t*)&_big_value_storage, sizeof(_BigValue)), true};
-  }
 };
 
 template <typename DB, typename MergePolicy = ReplicationMergePolicy<DB>>
@@ -826,7 +772,6 @@ struct ReplicationReceiverFSM {
 
     // Wire up the aspect from the DB for merge decisions
     _merge_policy.aspect = &_db->aspect();
-    _merge_policy.big_value_receiver = &_big_value;
     _db->aspect().init_cursor_context(_merge_policy._merge_context);
   }
 
@@ -859,8 +804,9 @@ struct ReplicationReceiverFSM {
     _events = events;
     _session_id = 0;
 
-    // A previous failed merge may still own its transaction if an aspect
-    // vetoed rollback. Retry cleanup before starting another session.
+    // A rejected rollback from a failed merge may still leave this cursor
+    // owning the merge transaction. Retry rollback before reusing the FSM;
+    // successful replication never retains a transaction beyond the merge.
     if (_cursor->is_transaction_active()) {
       bool rolled_back;
       try {
@@ -1098,48 +1044,72 @@ struct ReplicationReceiverFSM {
   }
 
    void _handle_trie_data(const Slice& payload) {
-    Slice subtrie_path;
-    const TransferTrieHeader* hdr =
-        Transfer::parse_header(payload, &subtrie_path);
-
-    if (!hdr) {
-      _transition_to_error(ReplicationError::INVALID_MESSAGE,
-                           "Failed to parse TRIE_DATA header");
-      return;
-    }
-
-    // Detect transition from main trie to deletion trie
-    auto msg_db_type = static_cast<DbType>(hdr->db_type);
-    if (msg_db_type != _current_db_type) {
-      if (_phase().pending_children || _phase().awaiting_big_values) {
+    _total_bytes += payload.size();
+    size_t offset = 0;
+    while (offset < payload.size()) {
+      Slice remaining = payload.advance(offset);
+      Slice subtrie_path;
+      const TransferTrieHeader* hdr =
+          Transfer::parse_header(remaining, &subtrie_path);
+      if (!hdr) {
         _transition_to_error(ReplicationError::INVALID_MESSAGE,
-                             "Replication changed phase before data arrived");
+                             "Failed to parse TRIE_DATA fragment header");
         return;
       }
-      _transition_db_type(msg_db_type);
+
+      size_t minimum_size =
+          (sizeof(TransferTrieHeader) + subtrie_path.size() + 7) & ~size_t(7);
+      uint64_t wire_fragment_size = hdr->total_size;
+      if (wire_fragment_size < minimum_size ||
+          wire_fragment_size > remaining.size()) {
+        _transition_to_error(ReplicationError::INVALID_MESSAGE,
+                             "Invalid TRIE_DATA fragment size");
+        return;
+      }
+      size_t fragment_size = static_cast<size_t>(wire_fragment_size);
+      Slice fragment = remaining.slice(fragment_size);
+
+      auto msg_db_type = static_cast<DbType>(hdr->db_type);
+      if (msg_db_type != _current_db_type) {
+        if (_phase().pending_children || _phase().awaiting_big_values) {
+          _transition_to_error(ReplicationError::INVALID_MESSAGE,
+                               "Replication changed phase before data arrived");
+          return;
+        }
+        _transition_db_type(msg_db_type);
+      }
+
+      _total_nodes += hdr->node_count;
+      LEAVES_INTERNAL_LOG(
+          LEAVES_LOG_DEBUG,
+          "Receiver TRIE_DATA: session_id=%llu db_type=%d node_count=%u "
+          "path='%.*s' pending_children=%zu new_leaves=%zu\n",
+          (unsigned long long)_session_id, (int)_current_db_type,
+          (unsigned)hdr->node_count, (int)subtrie_path.size(),
+          subtrie_path.data(), _phase().pending_children,
+          _phase().new_leaves);
+
+      if (!_process_received_nodes(fragment, *hdr, subtrie_path)) return;
+      offset += fragment_size;
+      if (offset < payload.size()) {
+        size_t aligned_offset = (offset + 7) & ~size_t(7);
+        if (aligned_offset > payload.size()) {
+          _transition_to_error(ReplicationError::INVALID_MESSAGE,
+                               "Truncated TRIE_DATA fragment padding");
+          return;
+        }
+        offset = aligned_offset;
+      }
     }
-
-    _total_bytes += payload.size();
-    _total_nodes += hdr->node_count;
-
-    LEAVES_INTERNAL_LOG(
-        LEAVES_LOG_DEBUG,
-        "Receiver TRIE_DATA: session_id=%llu db_type=%d node_count=%u "
-        "path='%.*s' pending_children=%zu new_leaves=%zu\n",
-        (unsigned long long)_session_id, (int)_current_db_type,
-        (unsigned)hdr->node_count, (int)subtrie_path.size(),
-        subtrie_path.data(), _phase().pending_children, _phase().new_leaves);
 
     if (_events) {
       _events->on_progress(_session_id, _total_bytes, _total_nodes);
     }
-
-    // Process nodes: compare hashes and collect paths where we differ
-    _process_received_nodes(payload, *hdr, subtrie_path);
+    _send_prune_ack();
   }
 
   void _handle_big_value_start(const Slice& payload) {
-    auto err = _big_value.begin(payload);
+    auto err = _big_value.begin(payload, _phase()._big_values);
     if (err) {
       _transition_to_error(err.code, err.message.c_str());
       return;
@@ -1148,6 +1118,24 @@ struct ReplicationReceiverFSM {
                         "Receiver BIG_VALUE_START: session_id=%llu\n",
                         (unsigned long long)_session_id);
     _state = State::RECEIVING_BIG_VALUES;
+    size_t bytes_delta = 0;
+    bool all_received = false;
+    Slice first_chunk(
+        payload.data() + sizeof(BigValueStartHeader),
+        payload.size() - sizeof(BigValueStartHeader));
+    err = _big_value.append(first_chunk, bytes_delta, all_received);
+    if (err) {
+      _transition_to_error(err.code, err.message.c_str());
+      return;
+    }
+    _total_bytes += bytes_delta;
+    if (_events && bytes_delta) {
+      _events->on_progress(_session_id, _total_bytes, _total_nodes);
+    }
+    if (all_received) {
+      _phase().awaiting_big_values = false;
+      _state = State::RECEIVING;
+    }
     _send_big_value_ack();
   }
 
@@ -1186,22 +1174,21 @@ struct ReplicationReceiverFSM {
     _transport->send(_msg_builder.data(), _msg_builder.size());
   }
 
-  void _process_received_nodes(const Slice& payload,
+  bool _process_received_nodes(const Slice& payload,
                                const TransferTrieHeader& hdr,
                                const Slice& path) {
     if (hdr.node_count == 0) {
       if (hdr.root || !_phase().first_trie || _phase().pending_children) {
         _transition_to_error(ReplicationError::INVALID_MESSAGE,
                              "Unexpected empty trie fragment");
-        return;
+        return false;
       }
-      _send_prune_ack();
-      return;
+      return true;
     }
     if (!hdr.root) {
       _transition_to_error(ReplicationError::INVALID_MESSAGE,
                            "Trie fragment has no root");
-      return;
+      return false;
     }
 
     auto& phase = _phase();
@@ -1213,14 +1200,13 @@ struct ReplicationReceiverFSM {
     try {
       if (auto error = phase.add(payload, hdr, path)) {
         _transition_to_error(error.code, error.message);
-        return;
+        return false;
       }
     } catch (const std::exception& e) {
       _transition_to_error(ReplicationError::INTERNAL_ERROR, e.what());
-      return;
+      return false;
     }
-
-    _send_prune_ack();
+    return true;
   }
 
   void _transition_db_type(DbType new_db_type) {
@@ -1242,11 +1228,9 @@ struct ReplicationReceiverFSM {
   // start_transaction()), re-set the cursor root for a deletion phase.
   void _ensure_cursor_root(DbType db_type) {
     if (db_type == DbType::DB_DELETION) {
-      if constexpr (requires { _txn->deletion_root; }) {
-        using Transaction = typename DB::Transaction;
-        auto* txn = static_cast<Transaction*>(&*_cursor->_txn);
-        _cursor->set_root(&txn->deletion_root);
-      }
+      using Transaction = typename DB::Transaction;
+      auto* txn = static_cast<Transaction*>(&*_cursor->_txn);
+      _cursor->set_root(&txn->deletion_root);
     }
   }
 
@@ -1276,7 +1260,6 @@ struct ReplicationReceiverFSM {
             MergePolicy>
         merger(*_cursor, staged, _merge_policy);
     merger.exec();
-    _merge_policy._staged_value_owner = nullptr;
     _merge_policy.main_cursor = nullptr;
     _merge_policy.bigmemory = nullptr;
   }
@@ -1285,7 +1268,6 @@ struct ReplicationReceiverFSM {
     LEAVES_INTERNAL_LOG(LEAVES_LOG_DEBUG,
                         "Receiver clear_trie_state: session_id=%llu\n",
                         (unsigned long long)_session_id);
-    _merge_policy._staged_value_owner = nullptr;
     _main_trie.clear();
     _deletion_trie.clear();
   }
@@ -1315,16 +1297,12 @@ struct ReplicationReceiverFSM {
       // re-delivery of locally deleted keys during main trie merge.
       typename DB::CursorTraits::offset_e deletion_root{};
       std::optional<_Cursor<typename DB::CursorTraits>> deletion_cursor;
-      if constexpr (requires {
-                      std::declval<typename DB::Transaction>().deletion_root;
-                    }) {
-        using Transaction = typename DB::Transaction;
-        auto* txn = static_cast<Transaction*>(&*_cursor->_txn);
-        deletion_root = txn->deletion_root;
-        if (deletion_root) {
-          deletion_cursor.emplace(_db, &deletion_root);
-          _merge_policy._deletion_cursor = &*deletion_cursor;
-        }
+      using Transaction = typename DB::Transaction;
+      auto* txn = static_cast<Transaction*>(&*_cursor->_txn);
+      deletion_root = txn->deletion_root;
+      if (deletion_root) {
+        deletion_cursor.emplace(_db, &deletion_root);
+        _merge_policy._deletion_cursor = &*deletion_cursor;
       }
 
       if (has_deletion) {
@@ -1334,7 +1312,6 @@ struct ReplicationReceiverFSM {
 
       if (has_main) {
         if (has_deletion) {
-          using Transaction = typename DB::Transaction;
           auto* txn = static_cast<Transaction*>(&*_cursor->_txn);
           _cursor->set_root(&txn->root);
         }
@@ -1377,7 +1354,9 @@ struct ReplicationReceiverFSM {
   // Send ACK with prune paths (where hashes matched)
   // Sender will respond with next subtrie or COMPLETE
   void _send_prune_ack() {
-    _request_builder.begin(_session_id, _current_db_type);
+    _msg_builder.begin(ReplicationMsgType::SUBTRIE_ACK, _session_id);
+    _request_builder.begin(_msg_builder._buffer, _msg_builder.size(),
+                           _session_id, _current_db_type);
 
     // Add all paths where hashes matched (sender should prune these)
     for (const auto& [path, is_leaf] : _phase().prune_paths) {
@@ -1396,8 +1375,7 @@ struct ReplicationReceiverFSM {
 
     _phase().prune_paths.clear();
 
-    _msg_builder.begin(ReplicationMsgType::SUBTRIE_ACK, _session_id);
-    _msg_builder.append_payload(_request_builder.finalize());
+    _msg_builder.finalize_payload();
     _transport->send(_msg_builder.data(), _msg_builder.size());
   }
 

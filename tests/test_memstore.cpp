@@ -163,6 +163,47 @@ BOOST_AUTO_TEST_CASE(test_cursor_remove) {
   BOOST_CHECK_EQUAL(count, 9);
 }
 
+BOOST_AUTO_TEST_CASE(test_cursor_remove_trie) {
+  _MemoryStorage storage;
+  auto cursor = storage.create_cursor();
+
+  for (const auto& key :
+       {"abc", "abc/one", "abc/two", "abd", "long/common/a",
+        "long/common/b", "single-key", "z"}) {
+    cursor->find(key);
+    cursor->value(Slice("value"));
+  }
+
+  cursor->find("abc");
+  BOOST_CHECK_EQUAL(cursor->remove_trie(), 3u);
+  for (const auto& key : {"abc", "abc/one", "abc/two"}) {
+    cursor->find(key);
+    BOOST_CHECK(!cursor->is_valid());
+  }
+  cursor->find("abd");
+  BOOST_CHECK(cursor->is_valid());
+
+  cursor->find("long/com");
+  BOOST_CHECK_EQUAL(cursor->remove_trie(), 2u);
+  for (const auto& key : {"long/common/a", "long/common/b"}) {
+    cursor->find(key);
+    BOOST_CHECK(!cursor->is_valid());
+  }
+
+  cursor->find("single-");
+  BOOST_CHECK_EQUAL(cursor->remove_trie(), 1u);
+  cursor->find("single-key");
+  BOOST_CHECK(!cursor->is_valid());
+
+  cursor->find("missing");
+  BOOST_CHECK_THROW(cursor->remove_trie(), NoValidPosition);
+
+  cursor->find("");
+  cursor->remove_trie();
+  cursor->first();
+  BOOST_CHECK(!cursor->is_valid());
+}
+
 BOOST_AUTO_TEST_CASE(test_cursor_random_keys) {
   _MemoryStorage storage;
   auto cursor = storage.create_cursor();

@@ -20,6 +20,8 @@ Validation and staging of received replication trie fragments.
 namespace leaves {
 
 template <typename DB>
+// Validates one received trie phase, compares wire hashes with local state,
+// and stages only changed leaves until the receiver merges the phase.
 struct _ReceivedReplicationTrie {
   using Traits = typename DB::Traits;
   using Transfer = ReplicationTransferTrie<Traits::MAX_KEY_SIZE>;
@@ -29,6 +31,9 @@ struct _ReceivedReplicationTrie {
   using TempLeafNode = typename WireTraits::LeafNode;
   using Staging = _ReplicationStaging<typename DB::Storage>;
   using StagingDB = typename Staging::DB;
+  using ReceivedBigValue = _ReceivedBigValue<DB>;
+  using ReceivedBigValues =
+      std::unordered_map<uint64_t, ReceivedBigValue>;
 
   struct _Error {
     ReplicationError code = ReplicationError::NONE;
@@ -36,14 +41,19 @@ struct _ReceivedReplicationTrie {
     explicit operator bool() const { return code != ReplicationError::NONE; }
   };
 
-  // Leaf ACKs must not prune a trie continuation at the same path.
+  // Hash-matched paths returned in the next SUBTRIE_ACK. The boolean marks
+  // leaf matches, which must not prune a pending trie continuation.
   std::vector<std::pair<std::string, bool>> prune_paths;
+  // Distinguishes the phase's root fragment from subsequently deferred roots.
   bool first_trie = true;
   bool awaiting_big_values = false;
+  // Expected wire roots plus branches omitted because the transfer buffer filled.
   size_t pending_children = 0;
   size_t new_leaves = 0;
+  // Missing child branches keyed by the parent trie path.
   std::unordered_map<std::string, std::bitset<TempTrieNode::MAX_BRANCH_COUNT>>
       _pending_branches;
+  ReceivedBigValues _big_values;
 
   _HashLookup<DB>& _hash_lookup;
   size_t _max_big_value_size;
@@ -68,10 +78,13 @@ struct _ReceivedReplicationTrie {
     pending_children = 0;
     new_leaves = 0;
     _pending_branches.clear();
+    _big_values.clear();
   }
 
   bool has_data() const { return bool(_staging_cursor); }
 
+  // Validates a fragment, stages changed leaves, and records its continuation
+  // branches. The staging transaction is committed for the final merge.
   _Error add(const Slice& payload, const TransferTrieHeader& header,
              const Slice& path) {
     std::string path_buffer(path.data(), path.size());
@@ -117,6 +130,8 @@ struct _ReceivedReplicationTrie {
     return {};
   }
 
+  // Matching leaf hashes are pruned; differing leaves are size-checked and
+  // copied into the staging database for the later merge.
   _Error _compare_leaf(const TempOffset* wire_node, const char* buffer_end,
                        std::string& path, int expected_branch) {
     auto* leaf = wire_node->template resolve<TempLeafNode>();
@@ -161,14 +176,27 @@ struct _ReceivedReplicationTrie {
     _staging_cursor->find(Slice(path));
     if (_staging_cursor->is_valid())
       return {ReplicationError::INVALID_MESSAGE, "Duplicate replicated key"};
-    auto* data =
-        static_cast<uint8_t*>(_staging_cursor->reserve(leaf->vsize() + 1));
-    data[0] = leaf->is_big() ? 1 : 0;
-    std::memcpy(data + 1, leaf->vdata(), leaf->vsize());
+    if (leaf->is_big()) {
+      const auto* bv_hdr =
+          reinterpret_cast<const BigValueDataHeader*>(leaf->vdata());
+      _staging_cursor->reserve(bv_hdr->value_size);
+      auto* big_value = reinterpret_cast<_BigValue*>(
+          _staging_cursor->stack.back().leaf()->vdata());
+      auto chunk = big_value->data(_staging_cursor->_db);
+      _big_values.emplace(
+          bv_hdr->wire_chunk_offset,
+          ReceivedBigValue{chunk, bv_hdr->value_size, false});
+    } else {
+      auto* data = static_cast<uint8_t*>(
+          _staging_cursor->reserve(leaf->vsize()));
+      std::memcpy(data, leaf->vdata(), leaf->vsize());
+    }
     path.resize(path_len);
     return {};
   }
 
+  // Matching trie hashes prune complete subtrees. Otherwise, present children
+  // are followed and absent child slots are recorded for later fragments.
   _Error _compare_trie(const TempOffset* wire_node, const char* buffer_start,
                        const char* buffer_end, std::string& path,
                        int expected_branch) {
@@ -178,18 +206,10 @@ struct _ReceivedReplicationTrie {
       return {ReplicationError::INVALID_MESSAGE, "Truncated wire trie"};
     size_t count = trie->branch_count();
     size_t offsets_start = trie->branch_offsets_start();
-    if (count == 0 || count > TempTrieNode::MAX_BRANCH_COUNT ||
-        trie->branch_bits_start() != trie->calc_branch_bits_start() ||
-        offsets_start != trie->calc_branch_offsets_start() ||
-        offsets_start > remaining ||
+    if (!trie->is_valid() || offsets_start > remaining ||
         count * sizeof(TempOffset) > remaining - offsets_start) {
       return {ReplicationError::INVALID_MESSAGE, "Invalid wire trie layout"};
     }
-    size_t branches = trie->has_none() ? 1 : 0;
-    for (size_t i = 0; i < bits::count(trie->_branch_bits_index); ++i)
-      branches += bits::count(trie->branch_bits()[i]);
-    if (branches != count)
-      return {ReplicationError::INVALID_MESSAGE, "Invalid wire trie bitmap"};
     if (expected_branch != TempTrieNode::OUT_OF_RANGE &&
         (!trie->prefix_len() || expected_branch == TempTrieNode::NONE ||
          trie->prefix()[0] != expected_branch))
@@ -224,6 +244,8 @@ struct _ReceivedReplicationTrie {
     return error;
   }
 
+  // Resolves and bounds-checks a relative wire offset before dispatching its
+  // trie or leaf validation.
   _Error _compare(const TempOffset* wire_node, const char* buffer_start,
                   const char* buffer_end, std::string& path,
                   size_t minimum_node_position,

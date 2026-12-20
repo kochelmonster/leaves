@@ -12,6 +12,7 @@ Transfer buffer helpers for serializing and moving replication payloads.
 #include "_hash.hpp"
 #include "../db/_check.hpp"
 #include "../memory/_bigmemory.hpp"
+#include "../storage/_memstore.hpp"
 #include "../util/_transfer_trie.hpp"
 
 namespace leaves {
@@ -29,8 +30,9 @@ constexpr uint16_t TRANSFER_VERSION = REPLICATION_TRANSFER_VERSION;
 
 // Wire format header for replication transfer messages
 // All multi-byte fields are little-endian
-// Nodes are stored in pre-order DFS (parent before children)
-// The root is the FIRST node in the buffer
+// Nodes are stored in pre-order DFS (parent before children).
+// One TRIE_DATA payload may concatenate multiple aligned transfer headers,
+// each with its own root and node region.
 #pragma pack(push, 1)
 struct ReplicationTransferHeader {
   _little_uint32_t magic;
@@ -72,14 +74,20 @@ struct ReplicationTransferTrie
 
   static constexpr size_t DEFAULT_MAX_SIZE = 1024 * 1024;  // 1MB
 
-  size_t _header_size;
+  size_t _fragment_offset;
+  size_t _nodes_offset;
+  size_t _max_size;
   bool _finalized;
   bool full;
 
   explicit ReplicationTransferTrie(size_t max_size = DEFAULT_MAX_SIZE)
       : ReplicationTransferTrieBufferHolder(),
         Base(_buffer, 0),  // grow_delta=0: don't grow, bail out
-        _header_size(0), _finalized(false), full(false) {
+        _fragment_offset(0),
+        _nodes_offset(0),
+        _max_size(max_size),
+        _finalized(false),
+        full(false) {
     _buffer.reserve(max_size);
   }
 
@@ -90,22 +98,38 @@ struct ReplicationTransferTrie
   }
 
   // Initialize buffer with header for sending
-  void begin(uint64_t session_id, uint64_t snapshot_id, DbType db_type,
-             const Slice& subtrie_path) {
+  bool begin(uint64_t session_id, uint64_t snapshot_id, DbType db_type,
+             const Slice& subtrie_path, bool append = false) {
     if (subtrie_path.size() > 0xffffu) {
       throw std::length_error("Replication subtrie path exceeds wire limit");
     }
-    Base::clear();
+    if (append) {
+      Base::_node_count = 0;
+      size_t aligned_size = (_buffer.size() + 7) & ~size_t(7);
+      if (aligned_size > _buffer.capacity()) {
+        full = true;
+        return false;
+      }
+      _buffer.resize(aligned_size, 0);
+    } else {
+      Base::clear();
+    }
+    _fragment_offset = _buffer.size();
     _finalized = false;
     full = false;
 
     // Reserve space for header + subtrie_path, aligned to 8 bytes for nodes
     size_t raw_header_size = sizeof(ReplicationTransferHeader) + subtrie_path.size();
-    _header_size = (raw_header_size + 7) & ~size_t(7);  // Align to 8
-    _buffer.resize(_header_size, 0);  // Zero-pad alignment bytes
+    _nodes_offset = _fragment_offset + ((raw_header_size + 7) & ~size_t(7));
+    if (_nodes_offset > _max_size) {
+      full = true;
+      return false;
+    }
+    _buffer.resize(_nodes_offset, 0);
 
     // Write header (node_count and total_size will be updated in finalize)
-    auto* hdr = reinterpret_cast<ReplicationTransferHeader*>(_buffer.data());
+    auto* hdr = reinterpret_cast<ReplicationTransferHeader*>(
+        _buffer.data() + _fragment_offset);
     hdr->magic = REPLICATION_TRANSFER_MAGIC;
     hdr->version = REPLICATION_TRANSFER_VERSION;
     hdr->db_type = static_cast<uint8_t>(db_type);
@@ -117,15 +141,48 @@ struct ReplicationTransferTrie
 
     // Write subtrie path
     if (!subtrie_path.empty()) {
-      std::memcpy(_buffer.data() + sizeof(ReplicationTransferHeader),
+      std::memcpy(_buffer.data() + _fragment_offset +
+                      sizeof(ReplicationTransferHeader),
                   subtrie_path.data(), subtrie_path.size());
     }
+    return true;
+  }
+
+  bool can_allocate(size_t size) const {
+    const size_t aligned_size =
+        (_buffer.size() + 7) & ~size_t(7);
+    return aligned_size <= _max_size && size <= _max_size - aligned_size;
+  }
+
+  void clear_batch() {
+    Base::clear();
+    _fragment_offset = 0;
+    _nodes_offset = 0;
+    _finalized = false;
+    full = false;
+  }
+
+  void rollback_fragment(size_t size) {
+    _buffer.resize(size);
+    Base::_node_count = 0;
+    _finalized = false;
+    full = false;
   }
 
   // Add a source trie node to the buffer (converts to wire format)
   // Returns pointer to copied wire-format node, or nullptr if doesn't fit
   template <typename SrcTrieNode>
   TrieNode* add_trie_node(const SrcTrieNode* src) {
+    uint16_t prefix_size =
+        padding(sizeof(TrieNode) + src->prefix_len(),
+                sizeof(typename Base::Traits::uint32_e));
+    uint16_t dest_size =
+        align(prefix_size + src->branch_bits_size() +
+              src->branch_offsets_size());
+    if (!can_allocate(dest_size)) {
+      full = true;
+      return nullptr;
+    }
     auto* result = Base::add_trie_node(src);
     if (!result) {
       full = true;
@@ -134,7 +191,8 @@ struct ReplicationTransferTrie
 
     // Track first node (root is first in pre-order DFS)
     if (Base::node_count() == 1) {
-      auto* hdr = reinterpret_cast<ReplicationTransferHeader*>(_buffer.data());
+      auto* hdr = reinterpret_cast<ReplicationTransferHeader*>(
+          _buffer.data() + _fragment_offset);
       hdr->root.set_relative(reinterpret_cast<uint8_t*>(result));
       hdr->root.type(TRIE);
     }
@@ -145,6 +203,11 @@ struct ReplicationTransferTrie
   // Returns pointer to copied node, or nullptr if doesn't fit
   template <typename SrcLeafNode>
   LeafNode* add_leaf_node(const SrcLeafNode* src) {
+    uint16_t dest_size = LeafNode::size(src->key_size, src->vsize());
+    if (!can_allocate(dest_size)) {
+      full = true;
+      return nullptr;
+    }
     auto* result = Base::add_leaf_node(src);
     if (!result) {
       full = true;
@@ -153,7 +216,8 @@ struct ReplicationTransferTrie
 
     // Track first node (root is first in pre-order DFS)
     if (Base::node_count() == 1) {
-      auto* hdr = reinterpret_cast<ReplicationTransferHeader*>(_buffer.data());
+      auto* hdr = reinterpret_cast<ReplicationTransferHeader*>(
+          _buffer.data() + _fragment_offset);
       hdr->root.set_relative(reinterpret_cast<uint8_t*>(result));
       hdr->root.type(LEAF);
     }
@@ -179,12 +243,14 @@ struct ReplicationTransferTrie
   Slice finalize() {
     if (_buffer.empty()) return Slice();
 
-    auto* hdr = reinterpret_cast<ReplicationTransferHeader*>(_buffer.data());
+    auto* hdr = reinterpret_cast<ReplicationTransferHeader*>(
+        _buffer.data() + _fragment_offset);
     hdr->node_count = static_cast<uint32_t>(Base::node_count());
-    hdr->total_size = _buffer.size();
+    hdr->total_size = _buffer.size() - _fragment_offset;
     _finalized = true;
 
-    return Slice(_buffer.data(), _buffer.size());
+    return Slice(_buffer.data() + _fragment_offset,
+                 _buffer.size() - _fragment_offset);
   }
 
   // Get the raw buffer data
@@ -257,11 +323,28 @@ static_assert(sizeof(RequestChildrenHeader) == 17,
 // Builder for REQUEST_CHILDREN messages
 struct RequestChildrenBuilder {
   std::vector<uint8_t> _buffer;
-  void begin(uint64_t session_id, DbType db_type) {
-    _buffer.clear();
-    _buffer.resize(sizeof(RequestChildrenHeader));
+  std::vector<uint8_t>* _target = nullptr;
+  size_t _offset = 0;
 
-    auto* hdr = reinterpret_cast<RequestChildrenHeader*>(_buffer.data());
+  void begin(uint64_t session_id, DbType db_type) {
+    _target = nullptr;
+    _offset = 0;
+    _begin(_buffer, session_id, db_type);
+  }
+
+  void begin(std::vector<uint8_t>& buffer, size_t offset, uint64_t session_id,
+             DbType db_type) {
+    _target = &buffer;
+    _offset = offset;
+    _begin(buffer, session_id, db_type);
+  }
+
+  void _begin(std::vector<uint8_t>& buffer, uint64_t session_id,
+              DbType db_type) {
+    buffer.resize(_offset + sizeof(RequestChildrenHeader));
+
+    auto* hdr = reinterpret_cast<RequestChildrenHeader*>(
+        buffer.data() + _offset);
     hdr->magic = REQUEST_CHILDREN_MAGIC;
     hdr->session_id = session_id;
     hdr->db_type = static_cast<uint8_t>(db_type);
@@ -270,11 +353,12 @@ struct RequestChildrenBuilder {
     // Add padding byte after header to align first path_len to 2 bytes
     // Header is 17 bytes (odd), so we need 1 byte padding
     if (sizeof(RequestChildrenHeader) & 1) {
-      _buffer.push_back(0);
+      buffer.push_back(0);
     }
   }
 
   void add_path(const std::string& path, bool is_leaf = false) {
+    auto& buffer = _target ? *_target : _buffer;
     // path_len (2 bytes, aligned) + path data
     // Bit 15 of path_len is the leaf flag: set when the pruned node is a
     // NONE-branch leaf (a value stored at the exact path of an interior trie
@@ -282,30 +366,39 @@ struct RequestChildrenBuilder {
     // and non-NONE branches ('8', '9', ...) as children. An ACK for the
     // NONE-branch leaf must NOT cause the sender to discard its deferred
     // continuation for the trie's remaining children.
-    size_t offset = _buffer.size();
-    _buffer.resize(offset + 2 + path.size());
+    size_t offset = buffer.size();
+    buffer.resize(offset + 2 + path.size());
 
     uint16_t raw_len = (uint16_t)path.size();
     if (is_leaf) raw_len |= 0x8000u;  // set leaf flag in MSB
     _little_uint16_t path_len = raw_len;
-    std::memcpy(_buffer.data() + offset, &path_len, 2);
-    std::memcpy(_buffer.data() + offset + 2, path.data(), path.size());
+    std::memcpy(buffer.data() + offset, &path_len, 2);
+    std::memcpy(buffer.data() + offset + 2, path.data(), path.size());
 
     // Add padding if path length is odd to keep next path_len aligned
     if (path.size() & 1) {
-      _buffer.push_back(0);
+      buffer.push_back(0);
     }
 
     // Increment path count
-    auto* hdr = reinterpret_cast<RequestChildrenHeader*>(_buffer.data());
+    auto* hdr = reinterpret_cast<RequestChildrenHeader*>(
+        buffer.data() + _offset);
     hdr->path_count = hdr->path_count + 1;
   }
 
-  Slice finalize() { return Slice(_buffer.data(), _buffer.size()); }
+  Slice finalize() {
+    const auto& buffer = _target ? *_target : _buffer;
+    return Slice(buffer.data() + _offset, buffer.size() - _offset);
+  }
 
-  size_t size() const { return _buffer.size(); }
+  size_t size() const {
+    const auto& buffer = _target ? *_target : _buffer;
+    return buffer.size() - _offset;
+  }
   bool empty() const {
-    auto* hdr = reinterpret_cast<const RequestChildrenHeader*>(_buffer.data());
+    const auto& buffer = _target ? *_target : _buffer;
+    auto* hdr = reinterpret_cast<const RequestChildrenHeader*>(
+        buffer.data() + _offset);
     return hdr->path_count == 0;
   }
 };
@@ -381,20 +474,19 @@ inline RequestChildrenIterator request_children_iterator(
 // Performance: ~60-70% reduction in allocations during DFS traversal
 // Memory: Allocates fixed-size blocks; old blocks are never reallocated,
 //         so returned string_views remain valid until reset().
-class PathArena {
+struct _PathArena {
   std::list<std::vector<char>> _blocks;
   size_t _used = 0;
-  static constexpr size_t BLOCK_SIZE = 8192;  // 8KB per block
+  static constexpr size_t _BLOCK_SIZE = 8192;  // 8KB per block
 
- public:
-  PathArena() { _blocks.emplace_back(BLOCK_SIZE); }
+  _PathArena() { _blocks.emplace_back(_BLOCK_SIZE); }
 
   // Allocate space for a string and copy it.
   // The returned string_view is stable until reset() is called.
   std::string_view allocate(const std::string_view& str) {
     if (_used + str.size() > _blocks.back().size()) {
       // Current block is full — allocate a new one (old blocks stay intact)
-      _blocks.emplace_back((std::max)(BLOCK_SIZE, str.size()));
+      _blocks.emplace_back((std::max)(_BLOCK_SIZE, str.size()));
       _used = 0;
     }
     auto& block = _blocks.back();
@@ -408,7 +500,7 @@ class PathArena {
   // (e.g., when _pending is also cleared).
   void reset() {
     _blocks.clear();
-    _blocks.emplace_back(BLOCK_SIZE);
+    _blocks.emplace_back(_BLOCK_SIZE);
     _used = 0;
   }
 
@@ -421,7 +513,7 @@ class PathArena {
 
 // Pending trie node awaiting child transmission
 struct PendingTrieNode {
-  std::string_view path;  // Path to this node (points into PathArena)
+  std::string_view path;  // Path to this node (points into _PathArena)
   offset_t* offset;       // Absolute offset in sender's storage
   uint16_t next_child;  // Branch key to resume from (TrieNode::NONE = start, -2
                         // = node itself not sent)
@@ -430,13 +522,71 @@ struct PendingTrieNode {
       : path(p), offset(off), next_child(next) {}
 };
 
+struct _PendingTrieBatchTraits : _MemoryTraits {
+  static constexpr size_t AREA_SIZE = 32 * K;
+};
+
+template <typename Value>
+struct _PendingBatch {
+  using Storage = _MemoryStorageT<_PendingTrieBatchTraits>;
+  Storage _storage;
+  Storage::DB::cursor_ptr _cursor = _storage.create_cursor();
+  size_t _size = 0;
+
+  void clear() {
+    if (!_size) return;
+    _cursor->clear();
+    _storage.reset();
+    _size = 0;
+  }
+
+  bool empty() const { return _size == 0; }
+
+  void insert(const Value& value) {
+    _cursor->find(Slice(value.path.data(), value.path.size()));
+    if (_cursor->is_valid())
+      throw std::logic_error("Duplicate pending replication path");
+    auto* destination =
+      static_cast<Value*>(_cursor->reserve(sizeof(Value)));
+    std::memcpy(destination, &value, sizeof(Value));
+    ++_size;
+  }
+
+  void remove_prefix(const Slice& path) {
+    _cursor->find(path);
+    try {
+      const size_t removed = _cursor->remove_trie();
+      assert(removed <= _size);
+      _size -= removed;
+    } catch (const NoValidPosition&) {
+      return;
+    }
+  }
+
+  void remove(const Slice& path) {
+    _cursor->find(path);
+    if (!_cursor->is_valid()) return;
+    _cursor->remove();
+    --_size;
+  }
+
+  template <typename Container>
+  void move_to(Container& pending) {
+    for (_cursor->first(); _cursor->is_valid(); _cursor->next()) {
+      pending.emplace_back(
+        *reinterpret_cast<const Value*>(_cursor->value().data()));
+    }
+    clear();
+  }
+};
+
 // Pending big value awaiting transmission after trie sync
 struct PendingBigValue {
   offset_t leaf_offset;  // Source leaf offset for resolving data
   uint64_t
       wire_chunk_offset;  // The chunk_offset sent in wire format (for lookup)
   uint32_t value_size;    // Size of the actual value
-  std::string_view path;  // Path to the containing leaf (points into PathArena)
+  std::string_view path;  // Path to the containing leaf (points into _PathArena)
 
   PendingBigValue(offset_t off, uint64_t wire_off, uint32_t size,
                   std::string_view p = {})
@@ -465,6 +615,7 @@ struct TransferTrieSender {
   // Hash trie node types (for walking)
   using HashTrieNode = typename HashTraits::TrieNode;
   using HashLeafNode = typename HashTraits::LeafNode;
+  using HashLookup = _HashLookup<DB>;
 
   using Transfer = ReplicationTransferTrie<Traits::MAX_KEY_SIZE>;
   using WireOffset = typename Transfer::Offset;
@@ -481,15 +632,16 @@ struct TransferTrieSender {
   DB* _db;
   typename DB::txn_ptr _txn;
   typename DB::cursor_ptr _cursor;  // Reusable cursor for data trie lookup
+  HashLookup _hash_lookup;
   Transfer _transfer;
+  size_t _batch_nodes = 0;
+  size_t _max_batch_size;
   std::list<PendingTrieNode> _pending;  // Nodes awaiting transmission
-  std::list<PendingTrieNode>
-      _last_batch;  // Nodes from last batch, awaiting ACK
+  _PendingBatch<PendingTrieNode> _last_batch;  // Awaiting ACK
   std::vector<PendingBigValue>
       _pending_big_values;  // Big values to send after trie sync
-  std::vector<PendingBigValue>
-      _last_big_values;      // Big values from last batch, awaiting ACK
-  PathArena _path_arena;     // Arena allocator for path strings
+  _PendingBatch<PendingBigValue> _last_big_values;  // Awaiting ACK
+  _PathArena _path_arena;    // Arena allocator for path strings
   std::string _path_buffer;  // Reusable buffer for path manipulation
   std::string _prefix;
   hash_offset_e _selected_root;
@@ -503,7 +655,9 @@ struct TransferTrieSender {
                      size_t max_depth = 3)
       : _db(db),
         _txn(txn),
+      _hash_lookup(db, db->hash_root_ptr()),
         _transfer(buffer_size),
+        _max_batch_size(buffer_size),
         _session_id(Transfer::generate_session_id()),
         _snapshot_id(txn ? txn->txn_id : tid_t(0)),
         _db_type(DbType::DB_MAIN),
@@ -530,40 +684,11 @@ struct TransferTrieSender {
     if (_db_type == DbType::DB_DELETION) {
       // Set cursor root to deletion trie for deletion database
       _cursor->set_root(&_txn->deletion_root);
+      _hash_lookup.set_root(_db->deletion_hash_root_ptr());
     } else {
       _cursor->set_root(&_txn->root);
+      _hash_lookup.set_root(_db->hash_root_ptr());
     }
-  }
-
-  // Check if `path` should be pruned based on ACKed paths.
-  // Trie ACKs (!is_leaf): prune if path equals or is a descendant of ACK path.
-  // Leaf ACKs (is_leaf): only prune on exact match when prune_leaf_exact is
-  // set (used for big values whose data hasn't been sent yet).
-  // _last_batch entries are never pruned by leaf ACKs because the trie node
-  // at that path may still have un-ACKed child branches.
-  template <typename Iter>
-  static bool _is_pruned_by_ack(Iter& iter, std::string_view path,
-                                bool prune_leaf_exact) {
-    iter.reset();
-    while (iter.valid()) {
-      Slice acked_path = iter.path();
-      bool ack_is_leaf = iter.is_leaf();
-      // Trie ACK: prune descendants and exact matches
-      if (!ack_is_leaf && path.size() >= acked_path.size() &&
-          path.compare(0, acked_path.size(), acked_path.data(),
-                       acked_path.size()) == 0) {
-        return true;
-      }
-      // Leaf ACK: optionally prune exact match (for big values)
-      if (prune_leaf_exact && ack_is_leaf &&
-          path.size() == acked_path.size() &&
-          path.compare(0, acked_path.size(), acked_path.data(),
-                       acked_path.size()) == 0) {
-        return true;
-      }
-      iter.next();
-    }
-    return false;
   }
 
   // Process ACK: remove matching paths from _last_batch, then merge remaining
@@ -571,35 +696,19 @@ struct TransferTrieSender {
   // added when transmitted.
   template <typename Iter>
   void process_ack(Iter& iter) {
-    // Remove ACKed trie nodes and their descendants from _last_batch.
-    // Leaf ACKs never prune _last_batch — the trie node may still have
-    // un-ACKed child branches whose deferred continuations must be kept.
-    for (auto it = _last_batch.begin(); it != _last_batch.end();) {
-      if (_is_pruned_by_ack(iter, it->path, false)) {
-        it = _last_batch.erase(it);
+    iter.reset();
+    while (iter.valid()) {
+      if (iter.is_leaf()) {
+        _last_big_values.remove(iter.path());
       } else {
-        ++it;
+        _last_batch.remove_prefix(iter.path());
+        _last_big_values.remove_prefix(iter.path());
       }
+      iter.next();
     }
 
-    // Splice remaining nodes to end of _pending
-    _pending.splice(_pending.end(), _last_batch);
-    _last_batch.clear();
-
-    // Remove big values whose containing leaf was pruned (_hash matched).
-    // Trie ACKs prune all descendant big values; leaf ACKs prune exact matches.
-    for (auto bv_it = _last_big_values.begin();
-         bv_it != _last_big_values.end();) {
-      if (_is_pruned_by_ack(iter, bv_it->path, true)) {
-        bv_it = _last_big_values.erase(bv_it);
-      } else {
-        ++bv_it;
-      }
-    }
-    _pending_big_values.insert(_pending_big_values.end(),
-                               _last_big_values.begin(),
-                               _last_big_values.end());
-    _last_big_values.clear();
+    _last_batch.move_to(_pending);
+    _last_big_values.move_to(_pending_big_values);
 
     // Note: Don't reset arena here - pending nodes still reference it
     // Arena is reset in begin() when all pending lists are cleared
@@ -642,75 +751,81 @@ struct TransferTrieSender {
     return {data_ptr, bv.value_size};
   }
 
-  // Return the highest hash node whose entire subtree matches the prefix.
-  // path receives the absolute path to the node's parent.
-  bool _find_prefix_root(hash_offset_e* root, std::string& path) {
-    assert(!root->is_relative());
-    _selected_root = *root;
-    while (_selected_root && !_prefix.empty()) {
-      if (_selected_root.type() == LEAF) {
-        auto leaf = _db->template resolve<HashLeafNode>(&_selected_root);
-        std::string probe = path;
-        if (leaf->key_size) probe.push_back(static_cast<char>(leaf->data[0]));
-        _cursor->find(Slice(probe));
-        assert(_cursor->stack.size && _cursor->stack.back().is_leaf());
-        auto& transition = _cursor->stack.back();
-        auto& data_leaf = *transition.leaf();
-        std::string key(_cursor->key().data(), transition.keypos);
-        key.append(reinterpret_cast<const char*>(data_leaf.data),
-                   data_leaf.key_size);
-        return key.size() >= _prefix.size() &&
-               key.compare(0, _prefix.size(), _prefix) == 0;
-      }
+  // Return the highest hash node whose subtree contains the prefix.
+  // path receives the absolute path to the selected node's parent.
+  bool _find_prefix_root(std::string& path) {
+    auto& cursor = _hash_lookup.find_position(Slice(_prefix));
+    if (cursor.stack.size == 0) return false;
 
-      auto trie = _db->template resolve<HashTrieNode>(&_selected_root);
-      size_t parent_size = path.size();
-      path.append(reinterpret_cast<const char*>(trie->prefix()),
-                  trie->prefix_len());
-      size_t common = (std::min)(path.size(), _prefix.size());
-      if (path.compare(0, common, _prefix, 0, common) != 0) return false;
-      if (path.size() >= _prefix.size()) {
-        path.resize(parent_size);
-        return true;
-      }
-      auto* child =
-          trie->branch_offset(static_cast<uint8_t>(_prefix[path.size()]));
-      if (!child) return false;
-      assert(!child->is_relative());
-      _selected_root = *child;
+    auto& transition = cursor.stack.back();
+    path.assign(cursor.current_key.data(), transition.keypos);
+    _selected_root = *transition.offset;
+
+    if (transition.is_trie()) {
+      return cursor.rest_key.empty();
     }
-    return bool(_selected_root);
+
+    auto leaf = transition.leaf();
+    std::string probe = path;
+    probe.append(reinterpret_cast<const char*>(leaf->data), leaf->key_size);
+    _cursor->find(Slice(probe));
+    if (!_cursor->stack.size || !_cursor->stack.back().is_leaf()) return false;
+
+    auto& data_transition = _cursor->stack.back();
+    auto& data_leaf = *data_transition.leaf();
+    std::string key(_cursor->current_key.data(), data_transition.keypos);
+    key.append(reinterpret_cast<const char*>(data_leaf.data),
+               data_leaf.key_size);
+    return key.size() >= _prefix.size() &&
+           key.compare(0, _prefix.size(), _prefix) == 0;
   }
 
-  // Fill buffer - writes a complete trie structure to the buffer
-  // If _pending is empty, writes the root trie
-  // If _pending has nodes, picks the first and writes a subtrie of its next
-  // child as root All written nodes go to _last_batch
+  // Writes a batch of bounded transfer fragments to the buffer.
+  // If _pending is empty, starts at the selected root; otherwise, writes the
+  // next deferred child as the fragment root. Nodes that do not fit remain
+  // pending in _last_batch for later messages. Multiple pending children are
+  // packed into the remaining batch capacity before sending.
   // Walks the _hash trie structure, looking up data via cursor for leaves.
   size_t fill_buffer() {
+    _batch_nodes = 0;
+
     if (_pending.empty()) {
-      // First transmission - write root node and its descendants up to
-      // max_depth
-      _path_buffer.clear();
-
-      // Select _hash root based on db_type
-      hash_offset_e* hash_root = _db->hash_root_ptr();
-      if (_db_type == DbType::DB_DELETION) {
-        hash_root = _db->deletion_hash_root_ptr();
+      if (!_append_initial_fragment()) {
+        throw std::length_error(
+            "Replication transfer buffer is too small for a fragment");
       }
-
-      bool found = _find_prefix_root(hash_root, _path_buffer);
-      if (!found) _path_buffer.clear();
-      _transfer.begin(_session_id, _snapshot_id, _db_type, Slice(_path_buffer));
-      if (found)
-        _write_subtree(_path_buffer, &_selected_root, 0, nullptr, true);
-      return _transfer.node_count();
+      return _batch_nodes;
     }
 
-    // Pick last pending node (LIFO) so that later-inserted nodes (higher
-    // branch-key subtries, e.g. 'h' before 'e') are sent first. This ensures
-    // that subtries which share a common prefix with the receiver's local trie
-    // (and are thus prunable) are sent before lower-priority subtries.
+    _transfer.clear_batch();
+    while (!_pending.empty() && _transfer.size() < _max_batch_size) {
+      if (!_append_pending_fragment()) break;
+    }
+    if (_batch_nodes == 0) {
+      throw std::length_error(
+          "Replication transfer buffer is too small for a fragment");
+    }
+    return _batch_nodes;
+  }
+
+  size_t _append_initial_fragment() {
+    _path_buffer.clear();
+
+    bool found = _find_prefix_root(_path_buffer);
+    if (!found) _path_buffer.clear();
+    if (!_transfer.begin(_session_id, _snapshot_id, _db_type,
+                         Slice(_path_buffer))) {
+      return 0;
+    }
+    if (found) {
+      _write_subtree(_path_buffer, &_selected_root, 0, nullptr, true);
+    }
+    return _append_transfer_fragment();
+  }
+
+  bool _append_pending_fragment() {
+    const size_t batch_size = _transfer.size();
+    // LIFO lets later-inserted branch-key subtries go first.
     auto& pending = _pending.back();
     auto hash_trie = _db->template resolve<HashTrieNode>(pending.offset);
     assert(hash_trie);  // Should always resolve since it was transmitted before
@@ -724,20 +839,34 @@ struct TransferTrieSender {
     // subtrie_path so the receiver knows where this subtrie attaches.
     // The child's own compressed/key is NOT included — the receiver
     // unconditionally appends it from the wire node during _hash comparison.
-    _transfer.begin(_session_id, _snapshot_id, _db_type, Slice(_path_buffer));
+    if (!_transfer.begin(_session_id, _snapshot_id, _db_type,
+                         Slice(_path_buffer), true)) {
+      _transfer.rollback_fragment(batch_size);
+      return false;
+    }
     // Note: root=false because we're writing a CHILD of the pending node, not
     // the root. The leaf case in _write_subtree handles branch-char push/pop.
-    _write_subtree(_path_buffer, hash_trie->branch_offsets() + pending.next_child, 0,
-                   nullptr, false);
+    if (!_write_subtree(_path_buffer,
+                        hash_trie->branch_offsets() + pending.next_child, 0,
+                        nullptr, false)) {
+      _transfer.rollback_fragment(batch_size);
+      return false;
+    }
 
-    // the child as the TransferTrie root is guaranteed to be written.
     if (++pending.next_child >= hash_trie->branch_count()) {
       _pending.pop_back();
     }
-    return _transfer.node_count();
+    return _append_transfer_fragment() != 0;
   }
 
-  // Write a subtrie with DFS up to max_depth
+  size_t _append_transfer_fragment() {
+    Slice fragment = _transfer.finalize();
+    if (fragment.empty()) return 0;
+    _batch_nodes += _transfer.node_count();
+    return fragment.size();
+  }
+
+  // Write a bounded portion of a subtrie with DFS up to max_depth.
   // Walks the _hash trie structure, looking up data via cursor for leaves.
   // All written nodes are added to _last_batch for ACK tracking
   // Nodes at max_depth have their children NOT written (will be handled later
@@ -790,8 +919,8 @@ struct TransferTrieSender {
         full_key.append(reinterpret_cast<const char*>(data_leaf.data),
                         data_leaf.key_size);
         auto arena_path = _path_arena.allocate(full_key);
-        _last_big_values.emplace_back(*data_trans.offset, bv->chunk_offset,
-                                      bv->value_size, arena_path);
+        _last_big_values.insert(PendingBigValue(
+            *data_trans.offset, bv->chunk_offset, bv->value_size, arena_path));
       }
 
       // Set relative offset in parent if wire_link provided
@@ -816,7 +945,7 @@ struct TransferTrieSender {
       wire_link->type(TRIE);
     }
 
-    // Get wire array for setting child offsets
+    // Get wire array for setting ch  ild offsets
     auto* wire_trie = const_cast<typename Transfer::TrieNode*>(dest);
     WireOffset* wire_array = wire_trie->branch_offsets();
 
@@ -825,10 +954,9 @@ struct TransferTrieSender {
 
     if (depth >= _max_depth) {
       // path already includes the full compressed (appended above).
-      // Store the complete path so _is_pruned_by_ack sees the same
-      // path the receiver uses during _hash comparison.
+      // Store the complete path used by the receiver during hash comparison.
       auto arena_path = _path_arena.allocate(path);
-      _last_batch.emplace_back(arena_path, hash_offset, 0);
+      _last_batch.insert(PendingTrieNode(arena_path, hash_offset, 0));
       path.resize(path_len);
       return true;
     }
@@ -848,14 +976,16 @@ struct TransferTrieSender {
       // path that matches the receiver's _hash-comparison path.
       path.append((char*)hash_trie->prefix(), hash_trie->prefix_len());
       auto arena_path = _path_arena.allocate(path);
-      _last_batch.emplace_back(arena_path, hash_offset, i);
+      _last_batch.insert(PendingTrieNode(arena_path, hash_offset, i));
       path.resize(path_len);
     }
 
     return true;
   }
 
-  Slice finalize() { return _transfer.finalize(); }
+  Slice finalize() {
+    return Slice(_transfer.data(), _transfer.size());
+  }
   uint64_t session_id() const { return _session_id; }
   uint64_t snapshot_id() const { return _snapshot_id; }
 };

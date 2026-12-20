@@ -61,11 +61,37 @@ struct _Deleter {
     remove_node(back);
   }
 
-  void remove_node(Transition* trans) {
+  size_t exec_trie() {
+    assert(!back->is_leaf() || back->key().empty());
+    size_t removed = free_subtree(back->offset);
+    remove_node(back, true);
+    return removed;
+  }
+
+  size_t free_subtree(offset_e* offset) {
+    assert(*offset);
+    if (offset->type() == LEAF) {
+      auto leaf = resolve<LeafNode>(offset);
+      free_node(leaf);
+      return 1;
+    }
+
+    auto trie = resolve<TrieNode>(offset);
+    auto* children = trie->branch_offsets();
+    const int count = trie->branch_count();
+    size_t removed = 0;
+    for (int i = count - 1; i >= 0; --i) {
+      removed += free_subtree(children + i);
+    }
+    free_node(trie);
+    return removed;
+  }
+
+  void remove_node(Transition* trans, bool already_freed = false) {
     if (trans->is_root()) {
       // remove the last node
       *trans->offset = offset_t();
-      free_node(trans->node);
+      if (!already_freed) free_node(trans->node);
       trans->pop();
       return;
     }
@@ -91,7 +117,7 @@ struct _Deleter {
         reduce_array(parent, prefix);
         break;
     }
-    free_node(node);
+    if (!already_freed) free_node(node);
   }
 
   void reduce_array(Transition& parent, uint16_t prefix) {

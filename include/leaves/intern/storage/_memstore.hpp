@@ -102,8 +102,11 @@ struct _MemoryDB {
 
   void init() {
     auto area_ptr = _storage.alloc_single_area();
+    _root = offset_e();
     _mem_manager.init(area_ptr->content_offset(), area_ptr->end());
   }
+
+  void reset() { init(); }
 
   const db_type* _internal() const { return this; }  // for _Dumper
 
@@ -211,18 +214,35 @@ struct _MemoryDB {
 };
 
 // Memory storage implementation
-struct _MemoryStorage {
-  typedef _MemoryTraits Traits;
+template <typename Traits_ = _MemoryTraits>
+struct _MemoryStorageT {
+  typedef Traits_ Traits;
   using page_ptr = typename Traits::ptr;
   using area_ptr = typename Traits::template Pointer<Area>;
   static constexpr auto AREA_SIZE = Traits::AREA_SIZE;
-  typedef _MemoryDB<_MemoryStorage> DB;
+  typedef _MemoryDB<_MemoryStorageT> DB;
 
   // Memory-based storage using vectors (single-threaded)
   std::vector<std::unique_ptr<char[]>> _areas;
   size_t _total_size = 0;
   DB _db;  // Single DB instance
-  _MemoryStorage() : _total_size(0), _db(*this) {}
+  _MemoryStorageT() : _total_size(0), _db(*this) {}
+
+  void reset() {
+    if (_areas.empty()) {
+      _db.init();
+      return;
+    }
+
+    while (_areas.size() > 1) _areas.pop_back();
+    _total_size = AREA_SIZE;
+
+    auto* area = reinterpret_cast<Area*>(_areas.front().get());
+    offset_t area_offset(reinterpret_cast<uintptr_t>(area));
+    area->init(area_offset, AREA_SIZE, 0);
+    _db._root = offset_t();
+    _db._mem_manager.init(area->content_offset(), area->end());
+  }
 
   // Area allocation - creates new memory areas
   area_ptr alloc_single_area() {
@@ -249,7 +269,7 @@ struct _MemoryStorage {
   // Single DB access
   DB& db() { return _db; }
 
-  DB::cursor_ptr create_cursor() { return _db.create_cursor(); }
+  typename DB::cursor_ptr create_cursor() { return _db.create_cursor(); }
 
   // Compatibility methods
   void flush(bool /*sync*/ = false, bool /*force*/ = false) {}
@@ -264,6 +284,8 @@ struct _MemoryStorage {
   const char* filename() const { return "memory"; }
   size_t file_size() const { return _total_size; }
 };
+
+using _MemoryStorage = _MemoryStorageT<>;
 
 }  // namespace leaves
 

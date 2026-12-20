@@ -613,6 +613,23 @@ struct _Cursor : public _ICursor<Traits_, _Cursor<Traits_>> {
   typedef Traits_ Traits;
   typedef _ICursor<Traits_, _Cursor<Traits_>> Cursor;
   using Cursor::Cursor;
+
+  size_t remove_trie() {
+    if (!this->stack.size || !this->rest_key.empty())
+      throw NoValidPosition();
+
+    size_t index = this->stack.size - 1;
+    auto* transition = &this->stack.data[index];
+    if (transition->is_leaf() && transition->leaf()->key_size == 0 &&
+        index > 0) {
+      --index;
+      transition = &this->stack.data[index];
+    }
+
+    this->stack.clear(index + 1);
+    this->current_key.resize(transition->keypos);
+    return _Deleter(*this).exec_trie();
+  }
 };
 
 // Write-Ahead Log mixin — provides WAL operations via CRTP to any cursor.

@@ -111,6 +111,24 @@ struct _TrieNode : Header_ {
   static uint8_t branch_bits_group(uint8_t val) { return (val >> 5); }
   static uint32_t branch_bit(uint8_t val) { return (val & BRANCH_BIT_MASK); }
   uint16_t size() const { return branch_offsets_end(); }
+
+  bool is_valid() const {
+    const int count = branch_count();
+    if (count < 1 || count > MAX_BRANCH_COUNT ||
+        branch_bits_start() != calc_branch_bits_start() ||
+        branch_offsets_start() != calc_branch_offsets_start()) {
+      return false;
+    }
+
+    size_t branches = has_none() ? 1 : 0;
+    const auto* branch_words = branch_bits();
+    const size_t branch_word_count = bits::count(_branch_bits_index);
+    for (size_t i = 0; i < branch_word_count; ++i) {
+      branches += bits::count(branch_words[i]);
+    }
+    return branches == static_cast<size_t>(count);
+  }
+
   uint16_t changed_len(uint8_t new_prefix_len) const {
     uint16_t prefix_size = padding(HEADER_SIZE + new_prefix_len,
                                    sizeof(uint32_e));
