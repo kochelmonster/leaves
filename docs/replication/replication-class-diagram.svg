@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1370" viewBox="0 0 1800 1370" role="img" aria-labelledby="chart-title chart-desc">
           <title id="chart-title">Leaves replication implementation class diagram</title>
-          <desc id="chart-desc">Public replication APIs wrap sender and receiver state machines. Sender transfer helpers and receiver staging helpers connect through a wire trie format. Staged data is merged into the replication database using a policy.</desc>
+          <desc id="chart-desc">Public replication APIs wrap sender and receiver state machines. The FSMs exchange a versioned protocol, sender and receiver transfer helpers stage trie and big-value data, and an atomic merge applies main and deletion phases.</desc>
           <defs>
             <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
               <path d="M0,0 L10,5 L0,10 z" fill="#64748b"/>
@@ -101,22 +101,23 @@
             <text class="member" x="12" y="85">+on_complete(...)</text>
             <text class="member" x="12" y="108">+on_error(...)</text>
           </g></a>
-          <g transform="translate(1435 85)">
+          <a class="source-link" href="../../include/leaves/intern/replication/_replication_protocol.hpp#L35" target="_blank"><g transform="translate(1435 85)">
             <rect class="card api" width="330" height="120"/>
-            <text class="class-name" x="12" y="25">run_replication</text>
+            <text class="class-name" x="12" y="25">ReplicationMsgHeader</text>
             <line class="divider" x1="0" y1="35" x2="330" y2="35"/>
-            <text class="member" x="12" y="61">delivers messages between</text>
-            <text class="member" x="12" y="85">sender / receiver in-process</text>
-          </g>
+            <text class="member" x="12" y="61">24-byte envelope + payload</text>
+            <text class="member" x="12" y="85">msg type / session / size / version</text>
+            <text class="member" x="12" y="108">+ ReplicationMsgType / Error</text>
+          </g></a>
 
           <a class="source-link" href="../../include/leaves/intern/replication/_replication_fsm.hpp#L199" target="_blank"><g transform="translate(35 315)">
             <rect class="card fsm" width="300" height="140"/>
             <text class="class-name" x="12" y="25">ReplicationSenderFSM&lt;DB&gt;</text>
             <line class="divider" x1="0" y1="35" x2="300" y2="35"/>
             <text class="member" x="12" y="58">-_sender, _txn, _state</text>
-            <text class="member" x="12" y="82">-_big_value_sender</text>
-            <text class="member" x="12" y="106">sends trie / big values</text>
-            <text class="member" x="12" y="129">waits for commit ACK</text>
+            <text class="member" x="12" y="82">-_big_value_sender, prefix, db_type</text>
+            <text class="member" x="12" y="106">main trie, then deletion trie</text>
+            <text class="member" x="12" y="129">waits for receiver COMPLETE ACK</text>
           </g></a>
           <a class="source-link" href="../../include/leaves/intern/replication/_transfer.hpp#L453" target="_blank"><g transform="translate(385 315)">
             <rect class="card transfer" width="300" height="140"/>
@@ -130,8 +131,8 @@
             <rect class="card fsm" width="400" height="140"/>
             <text class="class-name" x="12" y="25">ReplicationReceiverFSM&lt;DB&gt;</text>
             <line class="divider" x1="0" y1="35" x2="400" y2="35"/>
-            <text class="member" x="12" y="58">-_main_trie, _deletion_trie</text>
-            <text class="member" x="12" y="82">-_big_value, _hash_lookup, _cursor</text>
+            <text class="member" x="12" y="58">-_receive_buffer, _incoming_buffer</text>
+            <text class="member" x="12" y="82">-_main_trie, _deletion_trie, _big_value</text>
             <text class="member" x="12" y="106">validates / ACKs; merges at COMPLETE</text>
             <text class="member" x="12" y="129">sends commit acknowledgment</text>
           </g></a>
@@ -155,22 +156,22 @@
             <rect class="card transfer" width="300" height="125"/>
             <text class="class-name" x="12" y="25">ReplicationTransferTrie</text>
             <line class="divider" x1="0" y1="35" x2="300" y2="35"/>
-            <text class="member" x="12" y="60">wire fragment / path format</text>
-            <text class="member" x="12" y="85">relative node offsets</text>
+            <text class="member" x="12" y="60">TRIE_DATA fragment / subtrie path</text>
+            <text class="member" x="12" y="85">aligned format with relative offsets</text>
           </g></a>
           <a class="source-link" href="../../include/leaves/intern/replication/_big_value_receiver.hpp#L43" target="_blank"><g transform="translate(735 565)">
             <rect class="card staging" width="400" height="125"/>
             <text class="class-name" x="12" y="25">_BigValueReceiver&lt;DB&gt;</text>
             <line class="divider" x1="0" y1="35" x2="400" y2="35"/>
             <text class="member" x="12" y="60">stages chunk bytes + wire-offset index</text>
-            <text class="member" x="12" y="85">copies values into destination on merge</text>
+            <text class="member" x="12" y="85">supports START / DATA / ACK stream</text>
           </g></a>
           <a class="source-link" href="../../include/leaves/intern/replication/_replication_fsm.hpp#L613" target="_blank"><g transform="translate(1185 565)">
             <rect class="card fsm" width="580" height="125"/>
             <text class="class-name" x="12" y="25">ReplicationMergePolicy&lt;DB&gt;</text>
             <line class="divider" x1="0" y1="35" x2="580" y2="35"/>
             <text class="member" x="12" y="60">extends StandardMergePolicy; applies aspect decisions</text>
-            <text class="member" x="12" y="85">handles deletion effects and big-value migration</text>
+            <text class="member" x="12" y="85">deletion effects first; main merge second</text>
           </g></a>
 
           <a class="source-link" href="../../include/leaves/intern/replication/_replication_staging_db.hpp#L33" target="_blank"><g transform="translate(35 815)">
