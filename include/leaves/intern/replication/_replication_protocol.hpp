@@ -19,8 +19,6 @@ enum class ReplicationMsgType : uint8_t {
       0x02,  // ACK subtries at paths - sender can skip (receiver → sender)
   COMPLETE = 0x03,           // Replication complete (either side)
   ERR = 0x04,                // Error occurred (either side)
-  FRACTION_COMPLETE = 0x05,  // Fraction merged, restart from root
-                             // (receiver → sender)
   BIG_VALUE_DATA = 0x06,     // Big value data transfer (sender → receiver)
   BIG_VALUE_ACK =
       0x07,  // Big value received acknowledgement (receiver → sender)
@@ -31,7 +29,7 @@ enum class ReplicationMsgType : uint8_t {
 constexpr uint32_t REPLICATION_MSG_MAGIC = 0x4C565250;  // "LVRP"
 
 // Message envelope wrapping all replication messages
-constexpr uint8_t REPLICATION_PROTOCOL_VERSION = 1;
+constexpr uint8_t REPLICATION_PROTOCOL_VERSION = 2;
 
 #pragma pack(push, 1)
 struct ReplicationMsgHeader {
@@ -66,8 +64,9 @@ struct BigValueDataHeader {
 static_assert(sizeof(BigValueDataHeader) == 12,
               "BigValueDataHeader must be 12 bytes");
 
-// Big value start header - sent in BIG_VALUE_START messages
-// Announces total count and aligned size so receiver can pre-allocate
+// Big value start header - begins a BIG_VALUE_START payload.
+// It announces the stream size so the receiver can allocate before processing
+// the optional first chunk following the header.
 #pragma pack(push, 1)
 struct BigValueStartHeader {
   _little_uint32_t count;                       // Number of big values to follow

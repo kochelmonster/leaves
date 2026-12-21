@@ -45,8 +45,7 @@ async function runReplicationTest(log, check) {
         sender = new LeavesReplicationSender(replDb1, Module);
         receiver = new LeavesReplicationReceiver(replDb2, Module);
 
-    // Use separate events objects so sender's onComplete doesn't mask
-    // the receiver still needing to process the COMPLETE message.
+    // Observe both sides of the completion handshake.
     let receivedError = null;
     let senderComplete = false;
 
@@ -102,7 +101,7 @@ async function runReplicationTest(log, check) {
 
     // Poll loop: feed messages between sender and receiver one at a time.
     // This ensures only one C++ async operation is in flight at any time.
-    // Continue until the receiver completes (processes COMPLETE and merges data).
+    // Continue until the receiver commits and the sender receives its ACK.
     for (let i = 0; i < 200; ++i) {
         let didWork = false;
 
@@ -125,8 +124,8 @@ async function runReplicationTest(log, check) {
         // Check state after processing messages but before yielding
         const rstate = receiver.state();
         const sstate = sender.state();
-        if (rstate === 'idle') {
-            log('Receiver state=idle, all data merged and committed');
+        if (rstate === 'idle' && sstate === 'idle') {
+            log('Both sides completed replication');
             break;
         }
         if (rstate === 'error' || sstate === 'error') {
@@ -142,6 +141,8 @@ async function runReplicationTest(log, check) {
 
     check('receiver completed', receiverComplete, true);
     check('receiver state idle', receiver.state(), 'idle');
+    check('sender completed', senderComplete, true);
+    check('sender state idle', sender.state(), 'idle');
 
         c2 = await replDb2.createCursor();
         await c2.find('key1');

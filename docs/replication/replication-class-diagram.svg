@@ -1,0 +1,240 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1370" viewBox="0 0 1800 1370" role="img" aria-labelledby="chart-title chart-desc">
+          <title id="chart-title">Leaves replication implementation class diagram</title>
+          <desc id="chart-desc">Public replication APIs wrap sender and receiver state machines. The FSMs exchange a versioned protocol, sender and receiver transfer helpers stage trie and big-value data, and an atomic merge applies main and deletion phases.</desc>
+          <defs>
+            <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+              <path d="M0,0 L10,5 L0,10 z" fill="#64748b"/>
+            </marker>
+          </defs>
+          <style>
+            .background { fill: #fff; }
+            .lane { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 2; }
+            .lane-title { font: 700 15px system-ui, sans-serif; fill: #475569; letter-spacing: .08em; }
+            .card { stroke-width: 2; rx: 9; }
+            .api { fill: #eff6ff; stroke: #3b82f6; }
+            .fsm { fill: #ecfdf5; stroke: #10b981; }
+            .transfer { fill: #fff7ed; stroke: #f97316; }
+            .staging { fill: #f5f3ff; stroke: #8b5cf6; }
+            .database { fill: #f1f5f9; stroke: #64748b; }
+            .class-name { font: 700 15px ui-monospace, monospace; fill: #0f172a; }
+            .member { font: 13px ui-monospace, monospace; fill: #334155; }
+            .divider { stroke: #94a3b8; }
+            .source-link:hover .card { stroke-width: 4; }
+            .edge { fill: none; stroke: #64748b; stroke-width: 2; marker-end: url(#arrow); }
+            .edge-label { font: 12px system-ui, sans-serif; fill: #475569; }
+            @media (prefers-color-scheme: dark) {
+              .background { fill: #1f2937; }
+              .lane { fill: #111827; stroke: #475569; }
+              .lane-title, .member, .edge-label { fill: #cbd5e1; }
+              .class-name { fill: #f8fafc; }
+              .api { fill: #172554; stroke: #60a5fa; }
+              .fsm { fill: #064e3b; stroke: #34d399; }
+              .transfer { fill: #431407; stroke: #fb923c; }
+              .staging { fill: #2e1065; stroke: #a78bfa; }
+              .database { fill: #1e293b; stroke: #94a3b8; }
+              .divider { stroke: #64748b; }
+            }
+          </style>
+          <rect class="background" width="1800" height="1370"/>
+          <rect class="lane" x="20" y="58" width="1760" height="180" rx="12"/>
+          <rect class="lane" x="20" y="275" width="1760" height="215" rx="12"/>
+          <rect class="lane" x="20" y="525" width="1760" height="215" rx="12"/>
+          <rect class="lane" x="20" y="775" width="1760" height="215" rx="12"/>
+          <rect class="lane" x="20" y="1025" width="1760" height="315" rx="12"/>
+          <text class="lane-title" x="38" y="48">PUBLIC API + TRANSPORT</text>
+          <text class="lane-title" x="38" y="265">STATE MACHINES + TRANSFER</text>
+          <text class="lane-title" x="38" y="515">WIRE DATA + RECEIVER HELPERS</text>
+          <text class="lane-title" x="38" y="765">STAGING + MERGE</text>
+          <text class="lane-title" x="38" y="1015">REPLICATION DATABASE MODEL</text>
+
+          <g aria-label="Class relationships">
+            <path class="edge" d="M185 205 V315"/>
+            <path class="edge" d="M535 205 V245 H935 V315"/>
+            <path class="edge" d="M335 410 H385"/>
+            <path class="edge" d="M1135 410 H1185"/>
+            <path class="edge" d="M185 455 V565"/>
+            <path class="edge" d="M535 455 V565"/>
+            <path class="edge" d="M935 455 V565"/>
+            <path class="edge" d="M1475 455 V745 H185 V815"/>
+            <path class="edge" d="M935 690 V745 H185 V815"/>
+            <path class="edge" d="M335 877 H385"/>
+            <path class="edge" d="M685 877 H735"/>
+            <path class="edge" d="M1135 877 H1185"/>
+            <path class="edge" d="M1475 940 V985 H935 V1070"/>
+          </g>
+          <text class="edge-label" x="198" y="260">wraps</text>
+          <text class="edge-label" x="548" y="260">wraps</text>
+          <text class="edge-label" x="338" y="398">uses</text>
+          <text class="edge-label" x="1140" y="398">stages</text>
+          <text class="edge-label" x="1000" y="735">stages</text>
+          <text class="edge-label" x="1000" y="870">merges</text>
+          <text class="edge-label" x="1460" y="970">owns header</text>
+
+          <a class="source-link" href="../../include/leaves/replication.hpp#L58" target="_blank"><g transform="translate(35 85)">
+            <rect class="card api" width="300" height="120"/>
+            <text class="class-name" x="12" y="25">ReplicationSender</text>
+            <line class="divider" x1="0" y1="35" x2="300" y2="35"/>
+            <text class="member" x="12" y="57">-_fsm: SenderFSM</text>
+            <text class="member" x="12" y="80">+begin(), on_message()</text>
+            <text class="member" x="12" y="103">+state(), error()</text>
+          </g></a>
+          <a class="source-link" href="../../include/leaves/replication.hpp#L127" target="_blank"><g transform="translate(385 85)">
+            <rect class="card api" width="300" height="120"/>
+            <text class="class-name" x="12" y="25">ReplicationReceiver</text>
+            <line class="divider" x1="0" y1="35" x2="300" y2="35"/>
+            <text class="member" x="12" y="57">-_fsm: ReceiverFSM</text>
+            <text class="member" x="12" y="80">+begin(), receive_buffer()</text>
+            <text class="member" x="12" y="103">+on_data_received()</text>
+          </g></a>
+          <a class="source-link" href="../../include/leaves/intern/replication/_replication_fsm.hpp#L113" target="_blank"><g transform="translate(735 85)">
+            <rect class="card api" width="300" height="120"/>
+            <text class="class-name" x="12" y="25">ReplicationTransport</text>
+            <line class="divider" x1="0" y1="35" x2="300" y2="35"/>
+            <text class="member" x="12" y="61">+send(data, size)</text>
+            <text class="member" x="12" y="88">abstract message transport</text>
+          </g></a>
+          <a class="source-link" href="../../include/leaves/intern/replication/_replication_fsm.hpp#L125" target="_blank"><g transform="translate(1085 85)">
+            <rect class="card api" width="300" height="120"/>
+            <text class="class-name" x="12" y="25">ReplicationEvents</text>
+            <line class="divider" x1="0" y1="35" x2="300" y2="35"/>
+            <text class="member" x="12" y="61">+on_progress(...)</text>
+            <text class="member" x="12" y="85">+on_complete(...)</text>
+            <text class="member" x="12" y="108">+on_error(...)</text>
+          </g></a>
+          <a class="source-link" href="../../include/leaves/intern/replication/_replication_protocol.hpp#L35" target="_blank"><g transform="translate(1435 85)">
+            <rect class="card api" width="330" height="120"/>
+            <text class="class-name" x="12" y="25">ReplicationMsgHeader</text>
+            <line class="divider" x1="0" y1="35" x2="330" y2="35"/>
+            <text class="member" x="12" y="61">24-byte envelope + payload</text>
+            <text class="member" x="12" y="85">msg type / session / size / version</text>
+            <text class="member" x="12" y="108">+ ReplicationMsgType / Error</text>
+          </g></a>
+
+          <a class="source-link" href="../../include/leaves/intern/replication/_replication_fsm.hpp#L199" target="_blank"><g transform="translate(35 315)">
+            <rect class="card fsm" width="300" height="140"/>
+            <text class="class-name" x="12" y="25">ReplicationSenderFSM&lt;DB&gt;</text>
+            <line class="divider" x1="0" y1="35" x2="300" y2="35"/>
+            <text class="member" x="12" y="58">-_sender, _txn, _state</text>
+            <text class="member" x="12" y="82">-_big_value_sender, prefix, db_type</text>
+            <text class="member" x="12" y="106">main trie, then deletion trie</text>
+            <text class="member" x="12" y="129">waits for receiver COMPLETE ACK</text>
+          </g></a>
+          <a class="source-link" href="../../include/leaves/intern/replication/_transfer.hpp#L453" target="_blank"><g transform="translate(385 315)">
+            <rect class="card transfer" width="300" height="140"/>
+            <text class="class-name" x="12" y="25">TransferTrieSender&lt;DB&gt;</text>
+            <line class="divider" x1="0" y1="35" x2="300" y2="35"/>
+            <text class="member" x="12" y="58">walks snapshot/hash trie</text>
+            <text class="member" x="12" y="82">tracks ACKed subtries</text>
+            <text class="member" x="12" y="106">collects pending big values</text>
+          </g></a>
+          <a class="source-link" href="../../include/leaves/intern/replication/_replication_fsm.hpp#L751" target="_blank"><g transform="translate(735 315)">
+            <rect class="card fsm" width="400" height="140"/>
+            <text class="class-name" x="12" y="25">ReplicationReceiverFSM&lt;DB&gt;</text>
+            <line class="divider" x1="0" y1="35" x2="400" y2="35"/>
+            <text class="member" x="12" y="58">-_receive_buffer, _incoming_buffer</text>
+            <text class="member" x="12" y="82">-_main_trie, _deletion_trie, _big_value</text>
+            <text class="member" x="12" y="106">validates / ACKs; merges at COMPLETE</text>
+            <text class="member" x="12" y="129">sends commit acknowledgment</text>
+          </g></a>
+          <a class="source-link" href="../../include/leaves/intern/replication/_received_trie.hpp#L23" target="_blank"><g transform="translate(1185 315)">
+            <rect class="card staging" width="580" height="140"/>
+            <text class="class-name" x="12" y="25">_ReceivedReplicationTrie&lt;DB&gt;</text>
+            <line class="divider" x1="0" y1="35" x2="580" y2="35"/>
+            <text class="member" x="12" y="58">validates offsets / layouts, compares hashes, tracks deferred branches</text>
+            <text class="member" x="12" y="82">stores changed leaves in its staging DB; collects prune paths</text>
+            <text class="member" x="12" y="106">one instance for main data, one for deletion data</text>
+          </g></a>
+
+          <a class="source-link" href="../../include/leaves/intern/replication/_big_value_sender.hpp#L18" target="_blank"><g transform="translate(35 565)">
+            <rect class="card transfer" width="300" height="125"/>
+            <text class="class-name" x="12" y="25">_BigValueSender&lt;Sender&gt;</text>
+            <line class="divider" x1="0" y1="35" x2="300" y2="35"/>
+            <text class="member" x="12" y="60">frames headers + value bytes</text>
+            <text class="member" x="12" y="85">into bounded stream chunks</text>
+          </g></a>
+          <a class="source-link" href="../../include/leaves/intern/replication/_transfer.hpp#L66" target="_blank"><g transform="translate(385 565)">
+            <rect class="card transfer" width="300" height="125"/>
+            <text class="class-name" x="12" y="25">ReplicationTransferTrie</text>
+            <line class="divider" x1="0" y1="35" x2="300" y2="35"/>
+            <text class="member" x="12" y="60">TRIE_DATA fragment / subtrie path</text>
+            <text class="member" x="12" y="85">aligned format with relative offsets</text>
+          </g></a>
+          <a class="source-link" href="../../include/leaves/intern/replication/_big_value_receiver.hpp#L43" target="_blank"><g transform="translate(735 565)">
+            <rect class="card staging" width="400" height="125"/>
+            <text class="class-name" x="12" y="25">_BigValueReceiver&lt;DB&gt;</text>
+            <line class="divider" x1="0" y1="35" x2="400" y2="35"/>
+            <text class="member" x="12" y="60">stages chunk bytes + wire-offset index</text>
+            <text class="member" x="12" y="85">supports START / DATA / ACK stream</text>
+          </g></a>
+          <a class="source-link" href="../../include/leaves/intern/replication/_replication_fsm.hpp#L613" target="_blank"><g transform="translate(1185 565)">
+            <rect class="card fsm" width="580" height="125"/>
+            <text class="class-name" x="12" y="25">ReplicationMergePolicy&lt;DB&gt;</text>
+            <line class="divider" x1="0" y1="35" x2="580" y2="35"/>
+            <text class="member" x="12" y="60">extends StandardMergePolicy; applies aspect decisions</text>
+            <text class="member" x="12" y="85">deletion effects first; main merge second</text>
+          </g></a>
+
+          <a class="source-link" href="../../include/leaves/intern/replication/_replication_staging_db.hpp#L33" target="_blank"><g transform="translate(35 815)">
+            <rect class="card staging" width="300" height="125"/>
+            <text class="class-name" x="12" y="25">_ReplicationStaging</text>
+            <line class="divider" x1="0" y1="35" x2="300" y2="35"/>
+            <text class="member" x="12" y="60">opens / removes temporary DB</text>
+            <text class="member" x="12" y="85">reclaims stale staging DBs</text>
+          </g></a>
+          <a class="source-link" href="../../include/leaves/intern/replication/_replication_staging_db.hpp#L21" target="_blank"><g transform="translate(385 815)">
+            <rect class="card staging" width="300" height="125"/>
+            <text class="class-name" x="12" y="25">_ReplicationStagingDB</text>
+            <line class="divider" x1="0" y1="35" x2="300" y2="35"/>
+            <text class="member" x="12" y="60">internal _DB / DefaultAspect</text>
+            <text class="member" x="12" y="85">source cursor for final merge</text>
+          </g></a>
+          <a class="source-link" href="../../include/leaves/intern/util/_merger.hpp#L105" target="_blank"><g transform="translate(735 815)">
+            <rect class="card transfer" width="400" height="125"/>
+            <text class="class-name" x="12" y="25">_Merger&lt;Dst, Src, Policy&gt;</text>
+            <line class="divider" x1="0" y1="35" x2="400" y2="35"/>
+            <text class="member" x="12" y="60">merges staged cursor into destination</text>
+            <text class="member" x="12" y="85">delegates add / overwrite to policy</text>
+          </g></a>
+          <a class="source-link" href="../../include/leaves/intern/replication/_replication_db.hpp#L116" target="_blank"><g transform="translate(1185 815)">
+            <rect class="card database" width="580" height="125"/>
+            <text class="class-name" x="12" y="25">_ReplicationDB&lt;Storage&gt;</text>
+            <line class="divider" x1="0" y1="35" x2="580" y2="35"/>
+            <text class="member" x="12" y="60">extends _DB; owns deletion-aware cursor / transaction</text>
+            <text class="member" x="12" y="85">maintains hash roots and purge lifecycle</text>
+          </g></a>
+
+          <a class="source-link" href="../../include/leaves/intern/replication/_replication_db.hpp#L70" target="_blank"><g transform="translate(35 1070)">
+            <rect class="card database" width="300" height="150"/>
+            <text class="class-name" x="12" y="25">_ReplicationTransaction</text>
+            <line class="divider" x1="0" y1="35" x2="300" y2="35"/>
+            <text class="member" x="12" y="60">extends _Transaction</text>
+            <text class="member" x="12" y="85">+deletion_root</text>
+            <text class="member" x="12" y="110">main + deletion snapshots</text>
+          </g></a>
+          <a class="source-link" href="../../include/leaves/intern/replication/_replication_db.hpp#L550" target="_blank"><g transform="translate(385 1070)">
+            <rect class="card database" width="300" height="150"/>
+            <text class="class-name" x="12" y="25">_ReplicationCursor</text>
+            <line class="divider" x1="0" y1="35" x2="300" y2="35"/>
+            <text class="member" x="12" y="60">extends _TransactionalCursor</text>
+            <text class="member" x="12" y="85">tracks deletes</text>
+            <text class="member" x="12" y="110">clears marker on reinsertion</text>
+          </g></a>
+          <a class="source-link" href="../../include/leaves/intern/replication/_replication_db.hpp#L27" target="_blank"><g transform="translate(735 1070)">
+            <rect class="card database" width="400" height="150"/>
+            <text class="class-name" x="12" y="25">_ReplicationDBHeader</text>
+            <line class="divider" x1="0" y1="35" x2="400" y2="35"/>
+            <text class="member" x="12" y="60">extends _DBHeader</text>
+            <text class="member" x="12" y="85">hash_control + hash allocator</text>
+            <text class="member" x="12" y="110">main / deletion hash roots</text>
+          </g></a>
+          <a class="source-link" href="../../include/leaves/intern/replication/_hash.hpp#L722" target="_blank"><g transform="translate(1185 1070)">
+            <rect class="card database" width="580" height="150"/>
+            <text class="class-name" x="12" y="25">_HashLookup&lt;DB&gt;</text>
+            <line class="divider" x1="0" y1="35" x2="580" y2="35"/>
+            <text class="member" x="12" y="60">looks up local hashes by key path</text>
+            <text class="member" x="12" y="85">receiver compares hashes before staging</text>
+            <text class="member" x="12" y="110">switches root for main / deletion phase</text>
+          </g></a>
+
+          <text class="edge-label" x="55" y="1285">Inheritance is labeled in class details; solid arrows show the main ownership and data flow.</text>
+        </svg>

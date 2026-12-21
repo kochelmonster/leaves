@@ -27,7 +27,7 @@ using namespace leaves;
 using StorageImpl  = MapStorage::StorageImpl;
 using MainDB       = _DB<StorageImpl>;
 using CDB          = _ConfluenceDB<MainDB>;
-using TDB          = _TributaryDB<StorageImpl>;
+using TribDB       = _TributaryDB<StorageImpl>;
 
 struct TributaryPreparation {
   TributaryPreparation() { std::remove(TEST_FILE); }
@@ -185,6 +185,42 @@ BOOST_AUTO_TEST_CASE(test_tributary_delete_propagates) {
 
   cursor->find(Slice("key"));
   BOOST_CHECK(!cursor->is_valid());
+}
+
+BOOST_AUTO_TEST_CASE(test_tributary_reserve_clears_tombstone) {
+  TributaryPreparation p;
+  auto storage = std::make_unique<StorageImpl>(TEST_FILE);
+  auto* tributary = storage->template open<_TributaryDB>("tributary");
+  auto cursor = tributary->create_cursor();
+
+  BOOST_REQUIRE(cursor->start_transaction());
+  cursor->find(Slice("key"));
+  cursor->value(Slice("old"));
+  BOOST_REQUIRE(cursor->commit());
+
+  BOOST_REQUIRE(cursor->start_transaction());
+  cursor->find(Slice("key"));
+  BOOST_REQUIRE(cursor->is_valid());
+  cursor->remove();
+  BOOST_REQUIRE(cursor->commit());
+
+  BOOST_REQUIRE(cursor->start_transaction());
+  cursor->find(Slice("key"));
+  char* value = static_cast<char*>(cursor->reserve(3));
+  BOOST_REQUIRE(value);
+  std::memcpy(value, "new", 3);
+
+  auto* txn = static_cast<typename TribDB::Transaction*>(&*cursor->_txn);
+  _Cursor<typename TribDB::CursorTraits> deletion_cursor(
+      tributary, &txn->delete_root);
+  deletion_cursor.find(Slice("key"));
+  BOOST_CHECK(!deletion_cursor.is_valid());
+
+  BOOST_REQUIRE(cursor->commit());
+
+  cursor->find(Slice("key"));
+  BOOST_REQUIRE(cursor->is_valid());
+  BOOST_CHECK(cursor->value() == Slice("new"));
 }
 
 BOOST_AUTO_TEST_CASE(test_tributary_merge_into_main) {

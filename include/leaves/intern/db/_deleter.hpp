@@ -61,11 +61,37 @@ struct _Deleter {
     remove_node(back);
   }
 
-  void remove_node(Transition* trans) {
+  size_t exec_trie() {
+    assert(!back->is_leaf() || back->key().empty());
+    size_t removed = free_subtree(back->offset);
+    remove_node(back, true);
+    return removed;
+  }
+
+  size_t free_subtree(offset_e* offset) {
+    assert(*offset);
+    if (offset->type() == LEAF) {
+      auto leaf = resolve<LeafNode>(offset);
+      free_node(leaf);
+      return 1;
+    }
+
+    auto trie = resolve<TrieNode>(offset);
+    auto* children = trie->branch_offsets();
+    const int count = trie->branch_count();
+    size_t removed = 0;
+    for (int i = count - 1; i >= 0; --i) {
+      removed += free_subtree(children + i);
+    }
+    free_node(trie);
+    return removed;
+  }
+
+  void remove_node(Transition* trans, bool already_freed = false) {
     if (trans->is_root()) {
       // remove the last node
       *trans->offset = offset_t();
-      free_node(trans->node);
+      if (!already_freed) free_node(trans->node);
       trans->pop();
       return;
     }
@@ -91,7 +117,7 @@ struct _Deleter {
         reduce_array(parent, prefix);
         break;
     }
-    free_node(node);
+    if (!already_freed) free_node(node);
   }
 
   void reduce_array(Transition& parent, uint16_t prefix) {
@@ -140,13 +166,19 @@ struct _Deleter {
       free_node(child);
     } else {
       leaf_ptr child = resolve<LeafNode>(child_remaining);
-      if (len + child->key_size > 255) {
-        // the compressed part is too big -> keep the parent
+      const size_t combined_key_size = size_t(len) + child->key_size;
+      const size_t combined_page_size =
+          sizeof(typename Traits::PageHeader) + LeafNode::HEADER_SIZE +
+          combined_key_size + child->vsize();
+      if (combined_key_size > 255 ||
+          combined_page_size >
+              Traits::PAGE_SIZES[Traits::PAGE_SIZES_COUNT - 1]) {
+        // The combined leaf is too large; retain the trie boundary.
         return reduce_array(parent, prefix);
       }
 
       memcpy(buffer + len, child->data, child->key_size);
-      len += child->key_size;
+      len = static_cast<uint8_t>(combined_key_size);
       parent.leaf() = alloc_node<leaf_ptr>(LeafNode::size(len, child->vsize()));
       parent.leaf()->key_size = len;
       parent.leaf()->value_size = child->value_size;

@@ -202,6 +202,41 @@ BOOST_AUTO_TEST_CASE(split_leaf_keep_bigvalue) {
   // 4. All subsequent operations work correctly
 }
 
+BOOST_AUTO_TEST_CASE(split_big_leaf_preserves_snapshot_and_rollback) {
+  Preparation p;
+  auto storage = Storage::create(TEST_FILE);
+  const std::string value(5000, 'V');
+  for (bool commit : {false, true}) {
+    auto db = storage->open(commit ? "commit" : "rollback");
+    auto writer = db.cursor();
+    writer.find("common-old");
+    writer.value(value);
+    BOOST_REQUIRE(writer.commit());
+    auto snapshot = db.cursor();
+
+    writer.find("common-new");
+    writer.value("new");
+    snapshot.find("common-old");
+    BOOST_REQUIRE(snapshot.is_valid());
+    BOOST_CHECK(snapshot.value() == Slice(value));
+
+    if (commit)
+      BOOST_REQUIRE(writer.commit());
+    else
+      BOOST_REQUIRE(writer.rollback());
+
+    snapshot.find("common-old");
+    BOOST_REQUIRE(snapshot.is_valid());
+    BOOST_CHECK(snapshot.value() == Slice(value));
+    auto current = db.cursor();
+    current.find("common-old");
+    BOOST_REQUIRE(current.is_valid());
+    BOOST_CHECK(current.value() == Slice(value));
+    current.find("common-new");
+    BOOST_CHECK(current.is_valid() == commit);
+  }
+}
+
 BOOST_AUTO_TEST_CASE(insert_one) {
   Preparation p;
   auto storage = Storage::create(TEST_FILE);
@@ -1112,6 +1147,31 @@ BOOST_AUTO_TEST_CASE(rollback_sees_committed_trie) {
   cursor.find("aaa");
   BOOST_CHECK(cursor.is_valid());
   BOOST_CHECK_EQUAL(cursor.value(), Slice("val_aaa"));
+}
+
+BOOST_AUTO_TEST_CASE(rollback_to_empty_then_reinsert) {
+  Preparation p;
+  auto storage = Storage::create(TEST_FILE);
+  for (const char* next_key : {"key", "other"}) {
+    auto db = storage->open(next_key);
+    auto cursor = db.cursor();
+    cursor.find("key");
+    cursor.value("temporary");
+    BOOST_REQUIRE(cursor.rollback());
+
+    cursor.find(next_key);
+    cursor.value("committed");
+    BOOST_CHECK_EQUAL(cursor.key(), Slice(next_key));
+    BOOST_REQUIRE(cursor.commit());
+
+    auto reader = db.cursor();
+    reader.first();
+    BOOST_REQUIRE(reader.is_valid());
+    BOOST_CHECK_EQUAL(reader.key(), Slice(next_key));
+    BOOST_CHECK_EQUAL(reader.value(), Slice("committed"));
+    reader.next();
+    BOOST_CHECK(!reader.is_valid());
+  }
 }
 
 BOOST_AUTO_TEST_CASE(rollback_position_preserved) {

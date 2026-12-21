@@ -367,6 +367,76 @@ BOOST_AUTO_TEST_CASE(test_fstore_type_mismatch_cached) {
       TypeMismatch);
 }
 
+BOOST_AUTO_TEST_CASE(test_inline_value_page_boundaries) {
+  DirPreparation prep;
+  auto path = prep.tempDir / "inline-boundaries.lvs";
+  using Traits = DBFileStore::Traits;
+  constexpr size_t max_page = Traits::PAGE_SIZES[Traits::PAGE_SIZES_COUNT - 1];
+  constexpr size_t overhead =
+      sizeof(Traits::PageHeader) + Traits::LeafNode::HEADER_SIZE;
+  const std::string full_page_value(max_page - Traits::LeafNode::HEADER_SIZE - 6,
+                                    'v');
+  const std::string big_value(Traits::AREA_SIZE + 4096, 'b');
+  const std::string boundary_value(max_page - overhead - 1, 'a');
+  const std::string above_boundary(boundary_value.size() + 1, 'c');
+  const std::string long_key(510, 'k');
+  const std::string long_value(max_page - overhead - 255 + 1, 'l');
+  const std::string shared_prefix(200, 'p');
+  const std::string combined_key = shared_prefix + "a";
+  const std::string sibling_key = shared_prefix + "b";
+  const std::string combined_value(max_page - overhead - combined_key.size() + 1,
+                                   'd');
+
+  {
+    DBFileStore storage(path.c_str());
+    auto* db = storage.open("test");
+    auto cursor = db->create_cursor();
+    cursor->find("big");
+    cursor->value(Slice(big_value));
+    cursor->find("inline");
+    cursor->value(Slice(full_page_value));
+    BOOST_REQUIRE(cursor->is_valid());
+    BOOST_CHECK(cursor->stack.back().leaf()->is_big());
+    BOOST_REQUIRE(cursor->commit(true));
+
+    cursor->find("a");
+    cursor->value(Slice(boundary_value));
+    BOOST_CHECK(!cursor->stack.back().leaf()->is_big());
+    cursor->find("c");
+    cursor->value("old");
+    cursor->find("c");
+    cursor->value(Slice(above_boundary));
+    BOOST_CHECK(cursor->stack.back().leaf()->is_big());
+    cursor->find(Slice(long_key));
+    cursor->value(Slice(long_value));
+    BOOST_CHECK(cursor->stack.back().leaf()->is_big());
+    cursor->find(Slice(sibling_key));
+    cursor->value("sibling");
+    cursor->find(Slice(combined_key));
+    cursor->value(Slice(combined_value));
+    BOOST_CHECK(cursor->stack.back().leaf()->is_big());
+    cursor->find(Slice(sibling_key));
+    cursor->remove();
+    BOOST_REQUIRE(cursor->commit(true));
+  }
+
+  {
+    DBFileStore storage(path.c_str());
+    auto cursor = storage.open("test")->create_cursor();
+    for (const auto& [key, expected] :
+         std::vector<std::pair<std::string, std::string>>{
+             {"big", big_value}, {"inline", full_page_value},
+             {"a", boundary_value}, {"c", above_boundary},
+             {long_key, long_value}, {combined_key, combined_value}}) {
+      cursor->find(Slice(key));
+      BOOST_REQUIRE_MESSAGE(cursor->is_valid(), key);
+      BOOST_CHECK(cursor->value() == Slice(expected));
+    }
+    cursor->find(Slice(sibling_key));
+    BOOST_CHECK(!cursor->is_valid());
+  }
+}
+
 // ── _CacheStore::_return_areas_at uncached (L597-602) ──────────────────
 
 BOOST_AUTO_TEST_CASE(test_fstore_remove_uncached_db) {

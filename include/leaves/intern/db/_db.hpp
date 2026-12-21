@@ -281,8 +281,10 @@ struct _WalDbMixin {
 // statically dispatch to overrides (e.g. _on_txn_freed) without virtual.
 template <typename Storage_,
           typename Transaction_ = _Transaction<typename Storage_::Traits>,
-          typename Header_ = _DBHeader<Storage_>, typename Self_ = void>
-struct _DB : public _WalDbMixin<_DB<Storage_, Transaction_, Header_, Self_>> {
+          typename Header_ = _DBHeader<Storage_>, typename Self_ = void,
+          typename Aspect_ = typename Storage_::Traits::Aspect>
+struct _DB
+    : public _WalDbMixin<_DB<Storage_, Transaction_, Header_, Self_, Aspect_>> {
   typedef Storage_ Storage;
   typedef Transaction_ Transaction;
   typedef Header_ Header;
@@ -296,18 +298,19 @@ struct _DB : public _WalDbMixin<_DB<Storage_, Transaction_, Header_, Self_>> {
   // CRTP self-type: derived class if provided, otherwise this class.
   using Self =
       std::conditional_t<std::is_void_v<Self_>,
-                         _DB<Storage_, Transaction_, Header_, Self_>, Self_>;
+                         _DB<Storage_, Transaction_, Header_, Self_, Aspect_>,
+                         Self_>;
 
-  typedef _DB<Storage_, Transaction_, Header_, Self_> DB;
+  typedef _DB<Storage_, Transaction_, Header_, Self_, Aspect_> DB;
 
   struct CursorTraits : public Storage::Traits {
-    typedef _DB<Storage_, Transaction_, Header_, Self_> DB;
+    typedef _DB<Storage_, Transaction_, Header_, Self_, Aspect_> DB;
     using tid_t = leaves::tid_t;
     using TrieNode = typename Storage::Traits::TrieNode;
     using LeafNode = typename Storage::Traits::LeafNode;
   };
 
-  using Aspect = typename Traits::Aspect;
+  using Aspect = Aspect_;
 
   static constexpr auto AREA_SIZE = Traits::AREA_SIZE;
   static constexpr auto& PAGE_SIZES = Traits::PAGE_SIZES;
@@ -316,7 +319,7 @@ struct _DB : public _WalDbMixin<_DB<Storage_, Transaction_, Header_, Self_>> {
   static constexpr uint16_t MAX_PAGE_SIZE = PAGE_SIZES[PAGE_SIZES_COUNT - 1];
   static constexpr uint64_t SIZE_BIT = uint64_t(1) << 63;
 
-  typedef _TransactionalCursor<CursorTraits> Cursor;
+  typedef _DefaultTransactionalCursor<CursorTraits> Cursor;
   typedef _MemManager<Traits> MemManager;
   typedef DB db_type;
   typedef std::shared_ptr<Cursor> cursor_ptr;
@@ -1068,13 +1071,8 @@ struct _DB : public _WalDbMixin<_DB<Storage_, Transaction_, Header_, Self_>> {
         return false;
 
       // Trie node structural checks
-      if (node->prefix_len() > 255) return false;
+      if (!node->is_valid()) return false;
       int cnt = node->branch_count();
-      if (cnt < 1 || cnt > TrieNode::MAX_BRANCH_COUNT) return false;
-
-      // Verify internal layout consistency
-      if (node->branch_bits_start() != node->calc_branch_bits_start()) return false;
-      if (node->branch_offsets_start() != node->calc_branch_offsets_start()) return false;
 
       // Verify total node size fits within used page space
       if (node->size() > hdr->used) return false;
@@ -1083,8 +1081,6 @@ struct _DB : public _WalDbMixin<_DB<Storage_, Transaction_, Header_, Self_>> {
       offset_e* arr = node->branch_offsets();
       for (int i = 0; i < cnt; i++) {
         if (!arr[i]) return false;
-        NodeTypes t = arr[i].type();
-        if (t != TRIE && t != LEAF) return false;
         if (!_check_trie_health(arr[i])) return false;
       }
       return true;
@@ -1101,7 +1097,6 @@ struct _DB : public _WalDbMixin<_DB<Storage_, Transaction_, Header_, Self_>> {
         return false;
 
       // Leaf node structural checks
-      if (leaf->key_size > 255) return false;
       if (leaf->size() != hdr->used) return false;
 
       return true;

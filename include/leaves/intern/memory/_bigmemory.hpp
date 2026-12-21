@@ -4,6 +4,8 @@ Large-value chunk storage and allocation helpers for big payload handling.
 #ifndef _LEAVES_BIGMEMORY_HPP
 #define _LEAVES_BIGMEMORY_HPP
 
+#include <algorithm>
+
 #include "../core/_port.hpp"
 #include "../db/_check.hpp"
 #include "_memory.hpp"
@@ -61,10 +63,12 @@ struct _BigMemory {
       : _db(db), _free_cursor(db, &bigmem->root), _bigmem(bigmem) {}
 
   template <typename LeafNode>
-  static uint16_t modify_size(uint16_t key, uint64_t size,
+  static uint16_t modify_size(size_t key_size, uint64_t size,
                               size_t big_inline_size = sizeof(BigValue)) {
-    key &= 0xff;
-    if (LeafNode::HEADER_SIZE + size + key > MAX_PAGE_SIZE)
+    if (key_size > 255) key_size = (key_size - 1) % 255 + 1;
+    const size_t overhead =
+        sizeof(typename Traits::PageHeader) + LeafNode::HEADER_SIZE + key_size;
+    if (overhead > MAX_PAGE_SIZE || size > MAX_PAGE_SIZE - overhead)
       return big_inline_size;
     return size;
   }

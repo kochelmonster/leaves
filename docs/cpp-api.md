@@ -553,6 +553,10 @@ int main() {
 All custom aspects should derive from `leaves::DefaultAspect` and override only
 the hooks they need.
 
+The inline value limit accounts for the page and leaf headers and up to 255
+bytes of the full key, allowing trie compaction to grow a leaf's key suffix.
+Larger values use big-value storage.
+
 - Cursor read/write/delete hooks
   - `Slice on_write(const Slice& key, const Slice& value, CursorContext& ctx)`:
     transform outbound value bytes before storage.
@@ -815,6 +819,8 @@ The replication wrappers operate on two public callback interfaces:
 
 - `ReplicationEvents`
   Override `on_complete(...)`, `on_error(...)`, and `on_progress(...)` to observe session lifecycle.
+  The sender completes after the receiver acknowledges its commit; use a
+  timeout to detect a lost acknowledgment or disconnected peer.
 
 ### `ReplicationSender<Storage, DBClass>`
 

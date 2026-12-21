@@ -195,16 +195,23 @@ struct _Merger {
 
   // Create a destination leaf with the supplied key suffix and source value.
   // Big values are migrated through the policy before the leaf is allocated.
+  MigratedValue source_value(SrcLeafNode& leaf) {
+    if constexpr (requires { handler.source_value(leaf, src_cursor); }) {
+      return handler.source_value(leaf, src_cursor);
+    } else {
+      return {leaf.value(), leaf.is_big()};
+    }
+  }
+
   leaf_ptr fill_leaf(const Slice& key, SrcLeafNode& src_leaf) {
-    Slice src_value;
-    bool is_big = false;
-    if (src_leaf.is_big()) {
+    MigratedValue source = source_value(src_leaf);
+    Slice src_value = source.data;
+    bool is_big = source.is_big;
+    if (is_big) {
       MigratedValue migrated =
           handler.migrate_big_value(src_leaf, src_cursor, dst_cursor);
       src_value = migrated.data;
       is_big = migrated.is_big;
-    } else {
-      src_value = src_leaf.value();
     }
     src_cursor._db->prefetch(src_value.data(), READ);
 
@@ -327,13 +334,14 @@ struct _Merger {
     // Check for exact key match: src is leaf and both keys end at split point
     if (src.is_leaf() && dst.cmp == 0) {
       auto& src_leaf = src.leaf();
+      auto source = source_value(*src_leaf);
       // Exact match — check may_overwrite before touching anything
       if (!handler.may_overwrite(current_key, dst_leaf->value(),
-                                 src_leaf->value(), dst_leaf->is_big(),
-                                 src_leaf->is_big())) {
+                                 source.data, dst_leaf->is_big(),
+                                 source.is_big)) {
         return;  // Keep dst unchanged
       }
-        if (_same_inline_value(*dst_leaf, *src_leaf)) return;
+      if (_same_inline_value(*dst_leaf, source)) return;
       // Overwrite: create new leaf with src's value, keeping dst's stored
       // key suffix. src may be positioned at a different trie depth than dst,
       // so src_leaf->key() may include bytes that already belong to dst's
@@ -419,8 +427,8 @@ struct _Merger {
     assert(src_leaf->key_size >= src_split_pos);
     uint8_t suffix_len = src_leaf->key_size - src_split_pos;
 
-    Slice src_value(src_leaf->value());
-    if (!handler.may_add_leaf(current_key, src_value, src_leaf->is_big()))
+    auto source = source_value(*src_leaf);
+    if (!handler.may_add_leaf(current_key, source.data, source.is_big))
       return;
 
     offset_t child1 = prepare_child();
@@ -699,11 +707,11 @@ struct _Merger {
   }
 
   // Compare inline values; big values are never considered equal here.
-  bool _same_inline_value(const LeafNode& destination, const SrcLeafNode& source) const {
-    return !destination.is_big() && !source.is_big() &&
-           destination.vsize() == source.vsize() &&
+  bool _same_inline_value(const LeafNode& destination, const MigratedValue& source) const {
+    return !destination.is_big() && !source.is_big &&
+           destination.vsize() == source.data.size() &&
            (!destination.vsize() ||
-            std::memcmp(destination.vdata(), source.vdata(), destination.vsize()) == 0);
+            std::memcmp(destination.vdata(), source.data.data(), destination.vsize()) == 0);
   }
 
   // Handle matching leaf branches directly; return false when they need
@@ -717,16 +725,17 @@ struct _Merger {
         (dst_leaf->key_size &&
          std::memcmp(dst_leaf->data, src_leaf->data, dst_leaf->key_size) != 0))
       return false;
+    auto value = source_value(*src_leaf);
     if constexpr (_has_may_overwrite) {
       const auto saved = current_key.size();
       current_key.append(reinterpret_cast<const char*>(src_leaf->data), src_leaf->key_size);
       const bool overwrite = handler.may_overwrite(
-          current_key, dst_leaf->value(), src_leaf->value(),
-          dst_leaf->is_big(), src_leaf->is_big());
+          current_key, dst_leaf->value(), value.data,
+          dst_leaf->is_big(), value.is_big);
       current_key.resize(saved);
       if (!overwrite) return true;
     }
-    if (_same_inline_value(*dst_leaf, *src_leaf)) return true;
+    if (_same_inline_value(*dst_leaf, value)) return true;
     auto replacement = fill_leaf(dst_leaf->key(), *src_leaf);
     *destination = resolve_offset(replacement);
     free_node(dst_leaf);
@@ -740,8 +749,8 @@ struct _Merger {
     // src is a leaf -> insert into dst trie (if may_add allows)
     auto& src_leaf = src.leaf();
 
-    if (!handler.may_add_leaf(current_key, src_leaf->value(),
-                              src_leaf->is_big()))
+    auto source = source_value(*src_leaf);
+    if (!handler.may_add_leaf(current_key, source.data, source.is_big))
       return;  // rejected
 
     uint16_t loffset;
@@ -823,8 +832,9 @@ struct _Merger {
       size_t saved = current_key.size();
       current_key.append((const char*)src_leaf->data, src_leaf->key_size);
 
-      bool accepted = handler.may_add_leaf(current_key, src_leaf->value(),
-                                             src_leaf->is_big());
+      auto source = source_value(*src_leaf);
+      bool accepted = handler.may_add_leaf(current_key, source.data,
+                                            source.is_big);
       current_key.resize(saved);
 
       if (!accepted) {

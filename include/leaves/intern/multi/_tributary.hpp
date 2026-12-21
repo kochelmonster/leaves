@@ -161,8 +161,11 @@ struct _TributaryDB
 // get_deletion_cursor() provides a read-only cursor into delete_root.
 
 template <typename CursorTraits_>
-struct _TributaryCursor : public _TransactionalCursor<CursorTraits_> {
-  using Base = _TransactionalCursor<CursorTraits_>;
+struct _TributaryCursor
+    : public _TransactionalCursor<CursorTraits_,
+                                  _TributaryCursor<CursorTraits_>> {
+  using Base =
+      _TransactionalCursor<CursorTraits_, _TributaryCursor<CursorTraits_>>;
   using Traits = CursorTraits_;
   using DB = typename Traits::DB;
   using offset_e = typename Traits::offset_e;
@@ -209,11 +212,10 @@ struct _TributaryCursor : public _TransactionalCursor<CursorTraits_> {
     _insert_tombstone(std::string(key.data(), key.size()));
   }
 
-  // Override value(slice) write: write to main trie + un-delete if needed
-  void value(const Slice& v) {
-    // Clear any tombstone for this key before writing
+  void* reserve(size_t size) {
+    void* result = Base::reserve(size);
     _remove_tombstone(this->current_key);
-    Base::value(v);
+    return result;
   }
 
   void _insert_tombstone(const std::string& key) {

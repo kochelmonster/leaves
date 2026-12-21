@@ -53,10 +53,12 @@ if(EMSCRIPTEN)
         include/leaves/intern/storage/_cachestore.hpp
         include/leaves/intern/storage/_browserstore.hpp
         include/leaves/intern/replication/_replication_protocol.hpp
-        include/leaves/intern/replication/_replication_slot.hpp
         include/leaves/intern/replication/_big_value_receiver.hpp
+        include/leaves/intern/replication/_big_value_sender.hpp
         include/leaves/intern/replication/_hash.hpp
+        include/leaves/intern/replication/_received_trie.hpp
         include/leaves/intern/replication/_replication_db.hpp
+        include/leaves/intern/replication/_replication_staging_db.hpp
         include/leaves/intern/replication/_replication_fsm.hpp
         include/leaves/intern/replication/_transfer.hpp
         include/leaves/intern/util/_threadpool.hpp
@@ -538,6 +540,7 @@ target_link_libraries(test_multiprocess_helper PUBLIC core Threads::Threads)
 leaves_stage_runtime_dlls(test_multiprocess_helper)
 
 add_executable(test_multiprocess tests/test_multiprocess.cpp)
+add_dependencies(test_multiprocess test_multiprocess_helper)
 target_link_libraries(test_multiprocess PUBLIC core leaves_test_support Threads::Threads)
 target_compile_definitions(test_multiprocess PRIVATE
     LEAVES_MP_HELPER_NAME="$<TARGET_FILE_NAME:test_multiprocess_helper>")

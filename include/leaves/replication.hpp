@@ -1,6 +1,8 @@
 #ifndef _LEAVES_REPLICATION_HPP
 #define _LEAVES_REPLICATION_HPP
 
+#include <stdexcept>
+
 #include <blake3.h>
 
 #include "db.hpp"
@@ -186,11 +188,19 @@ void run_replication(Sender& sender, Receiver& receiver,
     // Deliver messages to receiver
     while (receiver_transport.has_message()) {
       auto msg = receiver_transport.receive();
-      auto& buf = receiver.receive_buffer();
-      size_t to_copy = (std::min)(msg.size(), buf.available());
-      std::memcpy(buf.write_ptr(), msg.data(), to_copy);
-      buf.advance(to_copy);
-      receiver.on_data_received();
+      size_t offset = 0;
+      while (offset < msg.size()) {
+        auto& buf = receiver.receive_buffer();
+        size_t to_copy = (std::min)(msg.size() - offset, buf.available());
+        if (to_copy == 0) {
+          throw std::runtime_error("Replication receive buffer has no space");
+        }
+        std::memcpy(buf.write_ptr(), msg.data() + offset, to_copy);
+        buf.advance(to_copy);
+        offset += to_copy;
+        receiver.on_data_received();
+        if (receiver.state() == ReplicationState::ERR) break;
+      }
       activity = true;
     }
 
