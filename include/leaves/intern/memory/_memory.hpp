@@ -449,6 +449,8 @@ static_assert(alignof(Area) >= alignof(void*),
 
 // Simple linked list of areas with atomic value switching
 struct AreaList {
+  // Area lookup is intentionally bounded; allocating fresh storage is faster
+  // than scanning an arbitrarily long fragmentation list.
   static constexpr uint8_t MAX_ITER = 10;
 
   // Double buffered pointers
