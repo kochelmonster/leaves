@@ -495,6 +495,58 @@ BOOST_AUTO_TEST_CASE(test_area_init) {
   BOOST_CHECK_EQUAL(area.next, offset_t(1500));
 }
 
+BOOST_AUTO_TEST_CASE(test_recover_areas_splits_large_free_ranges) {
+  struct RecoveryHeader {
+    offset_t area_list_head_single = 0;
+    offset_t area_list_head_multi = 0;
+  };
+  struct RecoveredArea {
+    uint64_t size = 0;
+    offset_t next = 0;
+  };
+
+  constexpr uint64_t RECOVERY_AREA_SIZE = 2 * M;
+  static_assert((uint64_t(1) << 32) % RECOVERY_AREA_SIZE == 0);
+  constexpr uint64_t MAX_AREA_SIZE =
+      (uint64_t(1) << 32) - RECOVERY_AREA_SIZE;
+  constexpr uint64_t FIRST_AREA = RECOVERY_AREA_SIZE;
+  const uint64_t file_size = FIRST_AREA + MAX_AREA_SIZE + 3 * RECOVERY_AREA_SIZE;
+  std::map<uint64_t, RecoveredArea> recovered;
+  AreaPool pool;
+
+  _recover_areas<RecoveryHeader, RECOVERY_AREA_SIZE>(
+      pool, [](auto&& /*for_each*/) {},
+      file_size, FIRST_AREA,
+      [&recovered](uint64_t pos, void* dst, size_t size) {
+        BOOST_REQUIRE_EQUAL(size, sizeof(Area));
+        auto area = recovered.find(pos);
+        BOOST_REQUIRE(area != recovered.end());
+        auto* out = static_cast<Area*>(dst);
+        out->offset(pos);
+        out->size(static_cast<uint32_t>(area->second.size));
+        out->next = area->second.next;
+      },
+      [&recovered](uint64_t pos, const Area& area, bool) {
+        recovered[pos] = {area.size(), area.next};
+      },
+      [](auto&& /*mark_range*/) {});
+
+  uint64_t total_size = 0;
+  size_t area_count = 0;
+  offset_t current = pool.multi_areas.get_head();
+  while (current) {
+    auto area = recovered.find(uint64_t(current));
+    BOOST_REQUIRE(area != recovered.end());
+    BOOST_REQUIRE_LE(area->second.size, MAX_AREA_SIZE);
+    total_size += area->second.size;
+    area_count++;
+    current = area->second.next;
+  }
+
+  BOOST_CHECK_EQUAL(total_size, file_size - FIRST_AREA);
+  BOOST_CHECK_GE(area_count, 2u);
+}
+
 BOOST_AUTO_TEST_CASE(test_garbage_slot_empty_pop) {
   TestStorage storage;
   using GarbageSlot = TestStorage::MemManager::Slot;

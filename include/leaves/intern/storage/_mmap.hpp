@@ -531,13 +531,33 @@ struct _MemoryMapFile
 
     // Geometric growth: grow by at least 25% of current size or 10*AREA_SIZE
     constexpr uint64_t MIN_GROWTH = 10 * AREA_SIZE;
-    uint64_t geometric_growth = _memory->file_size / 4;  // 25% growth
+    static_assert(AREA_SIZE > 0);
+    static_assert((uint64_t(1) << 32) % AREA_SIZE == 0,
+                  "4 GiB must be a multiple of AREA_SIZE");
+    constexpr uint64_t MAX_AREA_SIZE = (uint64_t(1) << 32) - AREA_SIZE;
+    static_assert(MAX_AREA_SIZE >= MIN_GROWTH,
+                  "AREA_SIZE is too large for bounded file growth");
+    if (size > MAX_AREA_SIZE) {
+      throw LeavesException(
+          "Requested area size exceeds the 32-bit area size limit (" +
+          std::to_string(size) + " > " + std::to_string(MAX_AREA_SIZE) + ")");
+    }
+
+    uint64_t geometric_growth =
+        (std::min)(_memory->file_size / 4, MAX_AREA_SIZE);
     uint64_t total_growth =
         (std::max)((std::max)(size, MIN_GROWTH), geometric_growth);
-    total_growth = padding(total_growth, AREA_SIZE);
+    total_growth =
+        (std::min)(padding(total_growth, AREA_SIZE), MAX_AREA_SIZE);
 
-    if (_memory->file_size + total_growth > _region.get_size()) {
-      throw StorageFull(_region.get_size(), _memory->file_size + total_growth);
+    if (_memory->file_size > _region.get_size() ||
+        total_growth > _region.get_size() - _memory->file_size) {
+      uint64_t attempted_size =
+          total_growth >
+                  std::numeric_limits<uint64_t>::max() - _memory->file_size
+              ? std::numeric_limits<uint64_t>::max()
+              : _memory->file_size + total_growth;
+      throw StorageFull(_region.get_size(), attempted_size);
     }
 
     offset_t new_offset = _memory->file_size;

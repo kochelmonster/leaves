@@ -86,6 +86,35 @@ BOOST_AUTO_TEST_CASE(test_init) {
   BOOST_CHECK_THROW(wrong_signature(dbFilePath), std::runtime_error);
 }
 
+BOOST_AUTO_TEST_CASE(test_large_file_growth_uses_bounded_area_chunks) {
+  DirPreparation prep;
+  std::filesystem::path dbFilePath = prep.tempDir / "test.lvs";
+  constexpr uint64_t MAP_SIZE = 32 * G;
+  static_assert((uint64_t(1) << 32) % DBMMap::AREA_SIZE == 0);
+  constexpr uint64_t MAX_AREA_SIZE =
+      (uint64_t(1) << 32) - DBMMap::AREA_SIZE;
+  DBMMap db(narrow_path(dbFilePath).c_str(), MAP_SIZE, 0, 1);
+
+  BOOST_CHECK_THROW(db.resize_file(MAX_AREA_SIZE + DBMMap::AREA_SIZE),
+                    LeavesException);
+
+  constexpr uint64_t initial_file_size = 20 * G;
+  db._memory->file_size = initial_file_size;
+  auto allocated = db.resize_file(DBMMap::AREA_SIZE);
+
+  BOOST_CHECK_EQUAL(allocated->size(), DBMMap::AREA_SIZE);
+  BOOST_CHECK_EQUAL(db._memory->file_size,
+                    initial_file_size + MAX_AREA_SIZE);
+  BOOST_CHECK_EQUAL(std::filesystem::file_size(dbFilePath),
+                    db._memory->file_size);
+
+  offset_t remainder_offset = db._memory->area_pool.multi_areas.get_head();
+  BOOST_REQUIRE(remainder_offset);
+  auto* remainder =
+      reinterpret_cast<Area*>(static_cast<char*>(db.resolve(&remainder_offset)));
+  BOOST_CHECK_EQUAL(remainder->size(), MAX_AREA_SIZE - DBMMap::AREA_SIZE);
+}
+
 BOOST_AUTO_TEST_CASE(test_copy_write_pivot_path) {
   DirPreparation prep;
   std::filesystem::path dbFilePath = prep.tempDir / "copy_pivot.lvs";

@@ -749,16 +749,29 @@ void _recover_areas(AreaPool& pool, ForEachDBFn for_each_db, uint64_t file_size,
 
   uint64_t run_start = 0;
   uint64_t run_blocks = 0;
+  static_assert(AREA_SIZE > 0);
+  static_assert((uint64_t(1) << 32) % AREA_SIZE == 0,
+                "4 GiB must be a multiple of AREA_SIZE");
+  constexpr uint64_t MAX_AREA_SIZE = (uint64_t(1) << 32) - AREA_SIZE;
+  constexpr uint64_t MAX_RUN_BLOCKS = MAX_AREA_SIZE / AREA_SIZE;
 
   auto flush_run = [&]() {
-    if (run_blocks == 1)
+    while (run_blocks > MAX_RUN_BLOCKS) {
+      link_area(multi_head, multi_tail, run_start, MAX_AREA_SIZE);
+      run_start += MAX_AREA_SIZE;
+      run_blocks -= MAX_RUN_BLOCKS;
+    }
+    if (run_blocks == 1) {
       link_area(single_head, single_tail, run_start, AREA_SIZE);
-    else if (run_blocks > 1)
-      link_area(multi_head, multi_tail, run_start, run_blocks * AREA_SIZE);
+    } else if (run_blocks > 1) {
+      link_area(multi_head, multi_tail, run_start,
+                run_blocks * AREA_SIZE);
+    }
     run_blocks = 0;
   };
 
-  for (uint64_t pos = first_area_pos; pos + AREA_SIZE <= file_size;
+  for (uint64_t pos = first_area_pos;
+       pos <= file_size && file_size - pos >= AREA_SIZE;
        pos += AREA_SIZE) {
     if (occupied.count(pos)) {
       flush_run();
