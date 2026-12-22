@@ -62,7 +62,22 @@ int main(int argc, char** argv) {
       leaves::BigValueStartHeader start{};
       start.count = 1;
       start.total_aligned_size = mp_test::StorageImpl::AREA_SIZE + 4096;
-      if (receiver.begin(leaves::Slice(&start, sizeof(start))))
+      leaves::_ReplicationStaging<mp_test::StorageImpl> staging(*storage);
+      auto* staging_db = staging.open();
+      auto staging_cursor = staging_db->create_cursor();
+      staging_cursor->find("big-value");
+      staging_cursor->reserve(start.total_aligned_size);
+      auto* big_value = reinterpret_cast<leaves::_BigValue*>(
+          staging_cursor->stack.back().leaf()->vdata());
+      typename leaves::_BigValueReceiver<mp_test::MainDB>::ReceivedValues values;
+      values.emplace(
+          1u,
+          typename leaves::_BigValueReceiver<
+              mp_test::MainDB>::ReceivedValue{
+              big_value->data(staging_cursor->_db),
+              static_cast<uint32_t>(start.total_aligned_size), false});
+      staging_cursor->commit();
+      if (receiver.begin(leaves::Slice(&start, sizeof(start)), values))
         return 1;
       storage->flush(true, true);
       mp_test::abrupt_exit(mp_test::kCrashExitCode);

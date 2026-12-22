@@ -320,7 +320,7 @@ template <typename DBDst, typename DBSrc, typename MergePolicy>
 void exec_merger(DBDst& dst_db, DBSrc& src_db, MergePolicy& handler) {
   using DstCursorTraits = typename DBDst::CursorTraits;
   using SrcCursorTraits = typename DBSrc::CursorTraits;
-  using DstCursor = _TransactionalCursor<DstCursorTraits>;
+  using DstCursor = _DefaultTransactionalCursor<DstCursorTraits>;
   using SrcCursor = _Cursor<SrcCursorTraits>;
 
   auto src_root = &src_db.txn()->root;

@@ -93,7 +93,7 @@ std::shared_ptr<Storage> build_main(const std::string& path, const Flags& f) {
 double merge_src_into_dst(InternalDB& dst_db, InternalDB& src_db) {
   using DstCursorTraits = typename InternalDB::CursorTraits;
   using SrcCursorTraits = typename InternalDB::CursorTraits;
-  using DstCursor = _TransactionalCursor<DstCursorTraits>;
+  using DstCursor = _DefaultTransactionalCursor<DstCursorTraits>;
   using SrcCursor = _Cursor<SrcCursorTraits>;
 
   auto src_root = &src_db.txn()->root;
