@@ -292,20 +292,23 @@ BOOST_AUTO_TEST_CASE(test_mp_recover_abandoned_replication_staging) {
   BOOST_CHECK_NE(uint64_t(storage->resolve(before)), uint64_t(orphan_area));
   _ReplicationStaging<StorageImpl> session(*storage);
   session.open();
+  session.close();
   std::vector<uint64_t> free_areas;
-  offset_t current = storage->_memory->area_pool.multi_areas.get_head();
-  while (current) {
-    uint64_t off = uint64_t(current);
-    BOOST_REQUIRE(std::find(free_areas.begin(), free_areas.end(), off) ==
-                  free_areas.end());
-    free_areas.push_back(off);
-    auto* area = reinterpret_cast<Area*>((char*)storage->_memory + off);
-    current = area->next;
-  }
+  auto collect_free_areas = [&](offset_t current) {
+    while (current) {
+      uint64_t off = uint64_t(current);
+      BOOST_REQUIRE(std::find(free_areas.begin(), free_areas.end(), off) ==
+                    free_areas.end());
+      free_areas.push_back(off);
+      auto* area = reinterpret_cast<Area*>((char*)storage->_memory + off);
+      current = area->next;
+    }
+  };
+  collect_free_areas(storage->_memory->area_pool.single_areas.get_head());
+  collect_free_areas(storage->_memory->area_pool.multi_areas.get_head());
   BOOST_CHECK_EQUAL(
       std::count(free_areas.begin(), free_areas.end(), uint64_t(orphan_area)),
       1);
-  session.close();
 }
 
 // ---------------------------------------------------------------------------
