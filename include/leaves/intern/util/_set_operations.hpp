@@ -143,17 +143,17 @@ struct _Intersector {
   };
 
   struct _PathBuffer {
-    std::array<char, 255> _inline;
+    std::array<char, 255> _inline_buffer;
     std::string _overflow;
     size_t _size = 0;
 
     void append(const char* bytes, size_t size) {
-      if (_overflow.empty() && size <= _inline.size() - _size) {
-        if (size) std::memcpy(_inline.data() + _size, bytes, size);
+      if (_overflow.empty() && size <= _inline_buffer.size() - _size) {
+        if (size) std::memcpy(_inline_buffer.data() + _size, bytes, size);
       } else {
         if (_overflow.empty()) {
           _overflow.reserve(_size + size);
-          _overflow.append(_inline.data(), _size);
+          _overflow.append(_inline_buffer.data(), _size);
         }
         _overflow.append(bytes, size);
       }
@@ -161,7 +161,7 @@ struct _Intersector {
     }
 
     const char* data() const {
-      return _overflow.empty() ? _inline.data() : _overflow.data();
+      return _overflow.empty() ? _inline_buffer.data() : _overflow.data();
     }
     size_t size() const { return _size; }
   };
