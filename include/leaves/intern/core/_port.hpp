@@ -6,6 +6,7 @@ Platform portability macros and compiler-specific compatibility helpers.
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +14,7 @@ Platform portability macros and compiler-specific compatibility helpers.
 #include <format>
 #include <limits>
 #include <string>
+#include <thread>
 
 #include "_exception.hpp"
 
@@ -584,6 +586,10 @@ FORCE_INLINE void cpu_relax() {
 #elif defined(LEAVES_ARM64)
   __asm__ __volatile__("yield");
 #endif
+}
+
+FORCE_INLINE void thread_backoff() {
+  std::this_thread::sleep_for(std::chrono::microseconds(1));
 }
 
 // Cross-platform prefetch function

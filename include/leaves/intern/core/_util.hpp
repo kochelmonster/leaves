@@ -206,19 +206,31 @@ struct SpinLock {
   std::atomic<uint32_t> _flag{0};
 
   void lock() {
-    while (_flag.exchange(1, std::memory_order_acquire)) {
-      // Spin on load (shared cache line) to reduce bus traffic
-      while (_flag.load(std::memory_order_relaxed)) {
+    static constexpr uint32_t SPIN_COUNT = 1024;
+    uint32_t spin = 0;
+    for (;;) {
+      uint32_t expected = 0;
+      if (!_flag.load(std::memory_order_relaxed) &&
+          _flag.compare_exchange_strong(expected, 1,
+                                        std::memory_order_acquire,
+                                        std::memory_order_relaxed)) {
+        return;
+      }
+
+      if (spin < SPIN_COUNT) {
+        ++spin;
         cpu_relax();
+      } else {
+        thread_backoff();
       }
     }
   }
 
   bool try_lock() {
     uint32_t expected = 0;
-    return _flag.compare_exchange_weak(expected, 1,
-                                       std::memory_order_acquire,
-                                       std::memory_order_relaxed);
+    return _flag.compare_exchange_strong(expected, 1,
+                                         std::memory_order_acquire,
+                                         std::memory_order_relaxed);
   }
 
   void unlock() { _flag.store(0, std::memory_order_release); }
