@@ -893,6 +893,9 @@ struct _DB
       tofill.add(garbage, count);
       tofill.add(i, slot.count);
     }
+
+    size_t recycled_containers = txn_->mem_manager.container_slot.count;
+    tofill.add(garbage, recycled_containers);
   }
 
   void _node_statistics(Statistics& stat, offset_t offset) {

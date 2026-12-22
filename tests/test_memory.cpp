@@ -3,6 +3,8 @@
 
 #include <boost/test/included/unit_test.hpp>
 #include <map>
+#include <random>
+#include <set>
 #include <vector>
 
 #include "leaves/intern/memory/_memory.hpp"
@@ -180,9 +182,6 @@ using MemManager = TestStorage::MemManager;
 BOOST_AUTO_TEST_CASE(test_free_overflow) {
   TestStorage storage;
 
-  static const int BC =
-      storage.mm.assign_slot(MemManager::PageContainer::SIZE);
-
   const uint16_t SPACE = 200;
 
   std::vector<offset_t> offsets;
@@ -203,7 +202,7 @@ BOOST_AUTO_TEST_CASE(test_free_overflow) {
   int sid = storage.mm.assign_slot(SPACE);
   BOOST_CHECK_EQUAL(storage.mm.slots[sid].count, count);
   BOOST_CHECK(storage.mm.slots[sid].ostart != storage.mm.slots[sid].oend);
-  int ccount = storage.mm.slots[BC].count;
+  int recycled_count = storage.mm.container_slot.count;
 
   offset_t last_offset = offsets.back();
   offsets.pop_back();
@@ -215,11 +214,11 @@ BOOST_AUTO_TEST_CASE(test_free_overflow) {
 
   BOOST_CHECK_EQUAL(storage.mm.slots[sid].count, 1);
   BOOST_CHECK(storage.mm.slots[sid].ostart == storage.mm.slots[sid].oend);
-  BOOST_CHECK_EQUAL(storage.mm.slots[BC].count, ccount + 1);
+  BOOST_CHECK_EQUAL(storage.mm.container_slot.count, recycled_count + 1);
 
   auto result = storage.alloc(SPACE);
   BOOST_CHECK_EQUAL(storage.resolve(result), last_offset);
-  BOOST_CHECK_EQUAL(storage.mm.slots[BC].count, ccount + 1);
+  BOOST_CHECK_EQUAL(storage.mm.container_slot.count, recycled_count + 1);
   BOOST_CHECK_EQUAL(storage.mm.slots[sid].count, 0);
 }
 
@@ -775,9 +774,7 @@ BOOST_AUTO_TEST_CASE(test_binary_search_edge_cases) {
   BOOST_CHECK_EQUAL(binary_search(sizes, sizes + 5, 50), 0);
 }
 
-// Test the circular reference prevention in _GarbageSlot::pop
-// This tests lines 122-128 in _memory.hpp
-BOOST_AUTO_TEST_CASE(test_garbage_slot_circular_prevention) {
+BOOST_AUTO_TEST_CASE(test_garbage_slot_container_recycling) {
   TestStorage storage;
   
   static const int BC = storage.mm.assign_slot(MemManager::PageContainer::SIZE);
@@ -801,20 +798,36 @@ BOOST_AUTO_TEST_CASE(test_garbage_slot_circular_prevention) {
   BOOST_CHECK(storage.mm.slots[BC].ostart == storage.mm.slots[BC].oend);
   BOOST_CHECK_EQUAL(storage.mm.slots[BC].iend, COUNT);
   
-  // Pop all items - the last one should trigger circular prevention
+  // Popping the final item retires its container without recursive allocation.
   for (int i = 0; i < COUNT - 1; ++i) {
     auto result = storage.alloc_slot(BC);
     BOOST_CHECK(result);
   }
-  
-  // This allocation should trigger the circular prevention logic
-  // because we're trying to pop the last PageContainer from the BC slot itself
+
   auto result = storage.alloc_slot(BC);
-  
-  // The circular prevention should have prevented returning the last BC
-  // so we should allocate a fresh one instead
   BOOST_CHECK(result);
-  BOOST_CHECK_EQUAL(storage.mm.slots[BC].count, 1);  // One BC still in the slot
+  BOOST_CHECK_EQUAL(storage.mm.slots[BC].count, 0);
+  BOOST_CHECK_EQUAL(storage.mm.container_slot.count, 1);
+}
+
+BOOST_AUTO_TEST_CASE(test_recycled_container_waits_for_snapshot) {
+  TestStorage storage;
+  auto container = storage.mm.alloc_container(storage);
+  offset_t container_offset = storage.resolve(container);
+
+  storage.mark_tid = tid_t(2);
+  storage.accept_tid = tid_t(1);
+  storage.mm.recycle_container(container, storage);
+  BOOST_CHECK_EQUAL(storage.mm.container_slot.count, 1);
+
+  auto fresh = storage.mm.alloc_container(storage);
+  BOOST_CHECK(storage.resolve(fresh) != container_offset);
+  BOOST_CHECK_EQUAL(storage.mm.container_slot.count, 1);
+
+  storage.accept_tid = tid_t(2);
+  auto recycled = storage.mm.alloc_container(storage);
+  BOOST_CHECK_EQUAL(storage.resolve(recycled), container_offset);
+  BOOST_CHECK_EQUAL(storage.mm.container_slot.count, 0);
 }
 
 // Test the empty slot cleanup logic in _GarbageSlot::pop
@@ -883,6 +896,52 @@ BOOST_AUTO_TEST_CASE(test_slot_push_overflow_container) {
   BOOST_CHECK(storage.mm.slots[sid].ostart != 0);
   BOOST_CHECK(storage.mm.slots[sid].oend != 0);
   BOOST_CHECK(storage.mm.slots[sid].ostart != storage.mm.slots[sid].oend);
+}
+
+BOOST_AUTO_TEST_CASE(test_slot_recycled_container_allocation) {
+  TestStorage storage;
+  constexpr int sid = TestStorage::MemManager::PageContainer::SLOT_ID;
+  std::mt19937 rng(1);
+  std::vector<offset_t> live;
+
+  for (int op = 0; op < 24000; ++op) {
+    bool grow_phase = (op / 3000) % 2 == 0;
+    bool allocate = live.empty() || rng() % 100 < (grow_phase ? 70u : 30u);
+
+    if (allocate) {
+      live.push_back(storage.resolve(storage.alloc_slot(sid)));
+    } else {
+      size_t index = rng() % live.size();
+      offset_t offset = live[index];
+      live[index] = live.back();
+      live.pop_back();
+      storage.free(storage.resolve(&offset));
+    }
+
+    if (op % 16 == 0) {
+      uint64_t linked_count = 0;
+      std::set<uint64_t> queued;
+      auto& slot = storage.mm.slots[sid];
+      if (slot.count) {
+        slot.iter(storage, [&](auto& block) {
+          ++linked_count;
+          BOOST_REQUIRE(queued.insert(uint64_t(block.link)).second);
+        });
+      }
+      uint64_t container_count = 0;
+      storage.mm.container_slot.iter(storage, [&](auto container) {
+        ++container_count;
+        BOOST_REQUIRE(queued.insert(uint64_t(storage.resolve(container))).second);
+      });
+      BOOST_REQUIRE_EQUAL(linked_count, uint64_t(slot.count));
+      BOOST_REQUIRE_EQUAL(container_count,
+                          uint64_t(storage.mm.container_slot.count));
+
+      for (offset_t offset : live) {
+        BOOST_REQUIRE(queued.count(uint64_t(offset)) == 0);
+      }
+    }
+  }
 }
 
 BOOST_AUTO_TEST_CASE(test_area_list_add_empty) {

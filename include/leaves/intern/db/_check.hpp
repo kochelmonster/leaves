@@ -373,12 +373,17 @@ struct _MemoryChecker {
       }
     }
 
-    // 3. Mark all trie nodes (branches and leaves)
+    // 3. Mark recyclable garbage containers.
+    txn_->mem_manager.container_slot.iter(db, [this](auto container) {
+      mark_page(db.resolve(container));
+    });
+
+    // 4. Mark all trie nodes (branches and leaves)
     if (txn_->root) {
       mark_trie_memory(txn_->root);
     }
 
-    // 4. Mark transaction pages
+    // 5. Mark transaction pages
     db.iter_transactions([this](txn_ptr txn) -> bool {
       mark_page(db.resolve(txn));
       return false;

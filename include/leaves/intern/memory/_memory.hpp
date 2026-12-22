@@ -120,14 +120,6 @@ struct _GarbageSlot {
     count--;
     istart++;
     if (istart >= PageContainer::COUNT) {
-      if (result->slot_id == PageContainer::SLOT_ID && !count) {
-        // avoid possible circle if the method is called by
-        // push(PageContainer::SLOT_ID)
-        count = 1;
-        istart--;
-        return nullptr;
-      }
-
       ostart = front->next;
       if (!ostart) {
         assert(iend == PageContainer::COUNT);
@@ -136,7 +128,7 @@ struct _GarbageSlot {
         iend = 0;
       }
       istart = 0;
-      mgr.free(front, resolver);
+      mgr.recycle_container(front, resolver);
     }
     return result;
   }
@@ -144,29 +136,28 @@ struct _GarbageSlot {
   template <typename Resolver>
   FORCE_INLINE void push(ptr& block, Resolver& resolver,
                          _MemManager<Traits>& mgr) {
-    cont_ptr back;
+    if (!oend || iend >= PageContainer::COUNT) {
+      cont_ptr new_back = mgr.alloc_container(resolver);
+      assert(new_back->slot_id == PageContainer::SLOT_ID);
 
-    if (oend) {
-      back = resolver.template resolve<PageContainer>(&oend, WRITE);
-      if (iend >= PageContainer::COUNT) {
-        cont_ptr new_back = mgr.alloc(PageContainer::SLOT_ID, resolver);
-        assert(new_back->slot_id == PageContainer::SLOT_ID);
+      if (!oend) {
+        assert(ostart == 0);
+        assert(istart == 0);
+        assert(iend == 0);
+        assert(count == 0);
         new_back->next = 0;
-        oend = back->next = resolver.resolve(new_back);
+        oend = ostart = resolver.resolve(new_back);
+      } else {
+        cont_ptr old_back =
+            resolver.template resolve<PageContainer>(&oend, WRITE);
+        new_back->next = 0;
+        oend = old_back->next = resolver.resolve(new_back);
         iend = 0;
-        resolver.make_dirty(back);
-        back = new_back;
+        resolver.make_dirty(old_back);
       }
-    } else {
-      assert(ostart == 0);
-      assert(istart == 0);
-      assert(iend == 0);
-      assert(count == 0);
-      back = cont_ptr(mgr.alloc(PageContainer::SLOT_ID, resolver));
-      assert(back->slot_id == PageContainer::SLOT_ID);
-      back->next = 0;
-      oend = ostart = resolver.resolve(back);
     }
+
+    cont_ptr back = resolver.template resolve<PageContainer>(&oend, WRITE);
     back->blocks[iend].link = resolver.resolve(block);
     assert(back->blocks[iend].link != 0);
     resolver.mark_for_recycle(back->blocks[iend]);
@@ -210,6 +201,80 @@ struct _GarbageSlot {
 };
 
 template <typename Traits>
+struct _ContainerGarbageSlot {
+  using PageContainer = _PageContainer<Traits>;
+  using cont_ptr = typename PageContainer::ptr;
+  using offset_e = typename Traits::offset_e;
+  using uint64_e = typename Traits::uint64_e;
+
+  void init() {
+    ostart = 0;
+    oend = 0;
+    count = 0;
+  }
+
+  template <typename Resolver>
+  cont_ptr pop(Resolver& resolver) {
+    if (!ostart) {
+      assert(!oend);
+      assert(count == 0);
+      return nullptr;
+    }
+
+    cont_ptr front =
+        resolver.template resolve<PageContainer>(&ostart, WRITE);
+    if (!resolver.may_recycle(*front)) return nullptr;
+
+    ostart = front->next;
+    count--;
+    if (!ostart) {
+      oend = 0;
+      assert(count == 0);
+    }
+    front->next = 0;
+    resolver.make_dirty(front);
+    return front;
+  }
+
+  template <typename Resolver>
+  void push(cont_ptr container, Resolver& resolver) {
+    assert(container);
+    assert(container->slot_id == PageContainer::SLOT_ID);
+    container->next = 0;
+
+    if (oend) {
+      cont_ptr back =
+          resolver.template resolve<PageContainer>(&oend, WRITE);
+      back->next = resolver.resolve(container);
+      resolver.make_dirty(back);
+    } else {
+      ostart = resolver.resolve(container);
+      assert(count == 0);
+    }
+
+    oend = resolver.resolve(container);
+    resolver.mark_for_recycle(*container);
+    resolver.make_dirty(container);
+    count++;
+  }
+
+  template <typename Resolver, typename Caller>
+  void iter(Resolver& resolver, Caller call) {
+    offset_t current = ostart;
+    while (current) {
+      cont_ptr container =
+          resolver.template resolve<PageContainer>(&current, WRITE);
+      call(container);
+      current = container->next;
+    }
+  }
+
+  offset_e ostart;
+  offset_e oend;
+  uint64_e count;
+};
+
+template <typename Traits>
 struct _MemManager {
   using uint32_e = typename Traits::uint32_e;
   using offset_e = typename Traits::offset_e;
@@ -233,10 +298,12 @@ struct _MemManager {
   offset_e left_over_start;
   offset_e left_over_end;
   Slot slots[COUNT];
+  _ContainerGarbageSlot<Traits> container_slot;
 
   // init the memory, header is a reserve memory space
   void init(offset_t allocation_start_, offset_t alloction_end_) {
     memset((void*)slots, 0, sizeof(slots));
+    container_slot.init();
     allocation_start = allocation_start_;
     allocation_end = alloction_end_;
     left_over_end = left_over_start = 0;
@@ -253,7 +320,6 @@ struct _MemManager {
   template <typename Resolver>
   page_ptr alloc(uint8_t sidx, Resolver& resolver) {
     assert(sidx < COUNT);
-    uint16_t bsize = PAGE_SIZES[sidx];
 
     Slot& slot = slots[sidx];
     page_ptr result = slot.pop(resolver, *this);
@@ -263,6 +329,15 @@ struct _MemManager {
       result->slot_id = sidx;
       return result;
     }
+
+    return alloc_fresh(sidx, resolver);
+  }
+
+  template <typename Resolver>
+  page_ptr alloc_fresh(uint8_t sidx, Resolver& resolver) {
+    assert(sidx < COUNT);
+    uint16_t bsize = PAGE_SIZES[sidx];
+    page_ptr result;
 
     if (left_over_start + bsize <= left_over_end) {
       result = resolver.template resolve<PageHeader>(&left_over_start, WRITE);
@@ -288,6 +363,21 @@ struct _MemManager {
     allocation_start += bsize;
     result->slot_id = sidx;
     return result;
+  }
+
+  template <typename Resolver>
+  typename PageContainer::ptr alloc_container(Resolver& resolver) {
+    auto result = container_slot.pop(resolver);
+    if (result) return result;
+
+    page_ptr page = alloc_fresh(PageContainer::SLOT_ID, resolver);
+    return typename PageContainer::ptr(page);
+  }
+
+  template <typename Resolver>
+  void recycle_container(typename PageContainer::ptr container,
+                         Resolver& resolver) {
+    container_slot.push(container, resolver);
   }
 
   template <typename Resolver>
