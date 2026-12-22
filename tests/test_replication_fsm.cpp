@@ -5654,6 +5654,7 @@ BOOST_FIXTURE_TEST_CASE(test_concurrent_purge_and_replication,
   auto* dst_impl = dst_db._internal();
 
   // Purge first (synchronous) to clean deletion trie
+  src_impl->cancel_purge();
   src_impl->set_retention(0);
   auto purge_result = src_impl->_do_purge(src_impl->_current_time());
   BOOST_CHECK_EQUAL(purge_result.purged, 50);

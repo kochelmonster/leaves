@@ -204,6 +204,41 @@ BOOST_AUTO_TEST_CASE(test_sanitize) {
   BOOST_CHECK_GE(std::filesystem::file_size(dbFilePath), db._memory->file_size);
 }
 
+BOOST_AUTO_TEST_CASE(test_sanitize_dead_process_recovers_areas) {
+  if constexpr (DBMMap::MAX_PROCESSES <= 1) return;
+
+  DirPreparation prep;
+  std::filesystem::path dbFilePath = prep.tempDir / "dead-process.lvs";
+  offset_t lost_area;
+
+  {
+    DBMMap db(narrow_path(dbFilePath).c_str());
+    auto area = db.alloc_single_area();
+    BOOST_REQUIRE(area);
+    lost_area = db.resolve(area);
+    db._memory->processes[DBMMap::MAX_PROCESSES - 1] = 0x40000000;
+    db._memory->clean_close = 1;
+  }
+
+  DBMMap db(narrow_path(dbFilePath).c_str());
+  bool recovered = false;
+  auto find_recovered = [&](offset_t current) {
+    while (current) {
+      auto* area =
+          reinterpret_cast<Area*>((char*)db._memory + uint64_t(current));
+      if (uint64_t(current) <= uint64_t(lost_area) &&
+          uint64_t(lost_area) < uint64_t(current) + area->size()) {
+        recovered = true;
+        return;
+      }
+      current = area->next;
+    }
+  };
+  find_recovered(db._memory->area_pool.single_areas.get_head());
+  find_recovered(db._memory->area_pool.multi_areas.get_head());
+  BOOST_CHECK(recovered);
+}
+
 BOOST_AUTO_TEST_CASE(test_exceptions) {
   DirPreparation prep;
   std::filesystem::path dbFilePath = prep.tempDir / "test.lvs";

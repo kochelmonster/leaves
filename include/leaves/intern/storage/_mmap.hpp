@@ -398,14 +398,14 @@ struct _MemoryMapFile
     boost::interprocess::scoped_lock<boost::interprocess::file_lock>
         flock_guard(flock);
 
-    if (sanitize_processes()) {
+    bool dead_process_found = false;
+    if (sanitize_processes(dead_process_found)) {
       new (&_memory->file_lock) Mutex();
-      // Only rebuild the free-area pool if the previous close was NOT clean
-      // (i.e. crash recovery). On a clean reopen the persisted pool state
-      // is authoritative and rebuilding would lose ownership of any areas
-      // not registered in the storage DB directory (e.g. confluence tributary
-      // slots).
-      if (!_memory->clean_close) recover_areas();
+      // A dead registered process is definitive crash evidence even if the
+      // mapped clean-close marker was not persisted. Otherwise rebuild only
+      // after an unclean close. A truly clean reopen preserves the persisted
+      // pool state, including areas not registered in the DB directory.
+      if (dead_process_found || !_memory->clean_close) recover_areas();
       _memory->clean_close = 0;  // now dirty until next clean close
       ++_memory->sanitize_generation;
       _memory->last_cursor_id.store(0);
@@ -430,18 +430,24 @@ struct _MemoryMapFile
     }
   }
 
-  bool sanitize_processes() {
+  bool sanitize_processes(bool& dead_process_found) {
     int free_count = 0;
     for (int i = 0; i < MAX_PROCESSES; i++) {
       if (_memory->processes[i]) {
         if (!process_is_alive(_memory->processes[i])) {
           _memory->processes[i] = 0;
+          dead_process_found = true;
           free_count++;
         }
       } else
         free_count++;
     }
     return free_count == MAX_PROCESSES;  // the first to open the db
+  }
+
+  bool sanitize_processes() {
+    bool dead_process_found = false;
+    return sanitize_processes(dead_process_found);
   }
 
   // Resolve offset - handles both absolute and relative offsets uniformly

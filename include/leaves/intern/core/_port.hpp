@@ -117,8 +117,11 @@ FORCE_INLINE bool process_is_alive(uint32_t pid) {
   HANDLE process = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
                                  static_cast<DWORD>(pid));
   if (process) {
+    DWORD exit_code = STILL_ACTIVE;
+    bool alive = !::GetExitCodeProcess(process, &exit_code) ||
+                 exit_code == STILL_ACTIVE;
     ::CloseHandle(process);
-    return true;
+    return alive;
   }
   // Access denied still means the process exists but we cannot query it.
   return ::GetLastError() == ERROR_ACCESS_DENIED;
