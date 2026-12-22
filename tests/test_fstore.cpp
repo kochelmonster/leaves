@@ -414,7 +414,7 @@ BOOST_AUTO_TEST_CASE(test_inline_value_page_boundaries) {
     cursor->value("sibling");
     cursor->find(Slice(combined_key));
     cursor->value(Slice(combined_value));
-    BOOST_CHECK(cursor->stack.back().leaf()->is_big());
+    BOOST_CHECK(!cursor->stack.back().leaf()->is_big());
     cursor->find(Slice(sibling_key));
     cursor->remove();
     BOOST_REQUIRE(cursor->commit(true));

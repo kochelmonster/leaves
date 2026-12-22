@@ -776,8 +776,29 @@ struct TransferTrieSender {
     std::string key(_cursor->current_key.data(), data_transition.keypos);
     key.append(reinterpret_cast<const char*>(data_leaf.data),
                data_leaf.key_size);
-    return key.size() >= _prefix.size() &&
-           key.compare(0, _prefix.size(), _prefix) == 0;
+    bool matches = key.size() >= _prefix.size() &&
+                   key.compare(0, _prefix.size(), _prefix) == 0;
+    if (matches) {
+      // An exact prefix key is the parent's NONE branch. Longer keys beginning
+      // with that prefix are sibling branches of the same trie. For example,
+      // "tenant/\0" is the NONE branch alongside "tenant/\0apple" and
+      // "tenant/\0banana". Promote to that parent only when its full compressed
+      // path matches the prefix, avoiding an unrelated ancestor.
+      if (cursor.stack.size >= 2 &&
+          cursor.stack.data[cursor.stack.size - 2].is_trie()) {
+        auto& parent = cursor.stack.data[cursor.stack.size - 2];
+        std::string parent_path(cursor.current_key.data(), parent.keypos);
+        auto trie = parent.trie();
+        parent_path.append(reinterpret_cast<const char*>(trie->prefix()),
+                           trie->prefix_len());
+        if (parent_path.size() >= _prefix.size() &&
+            parent_path.compare(0, _prefix.size(), _prefix) == 0) {
+          path.assign(cursor.current_key.data(), parent.keypos);
+          _selected_root = *parent.offset;
+        }
+      }
+    }
+    return matches;
   }
 
   // Writes a batch of bounded transfer fragments to the buffer.
