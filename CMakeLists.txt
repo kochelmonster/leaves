@@ -531,6 +531,9 @@ add_executable(test_string_insert tests/test_string_insert.cpp)
 
 add_executable(test_merger tests/test_merger.cpp)
 target_link_libraries(test_merger PUBLIC core leaves_test_support)
+if (MSVC)
+    target_compile_options(test_merger PRIVATE /bigobj)
+endif()
 
 add_executable(test_tributary tests/test_tributary.cpp)
 target_link_libraries(test_tributary PUBLIC core leaves_test_support)
